@@ -15,7 +15,15 @@ import { isMysqlConfigured, type TraceBodyInput } from "./mysql";
 import { recordRequest, usedToday } from "./stats";
 import { getConfig } from "./store";
 import { prepareTraceBody, tapStream, usageFromJsonBody, type UsageTotals } from "./stream";
-import { isFlexWindowActive, modelAllowed, type Config, type DownstreamKey, type Settings, type Upstream } from "./types";
+import {
+  isFlexWindowActive,
+  modelAllowed,
+  resolveUpstreamModel,
+  type Config,
+  type DownstreamKey,
+  type Settings,
+  type Upstream,
+} from "./types";
 
 /**
  * 转发核心：鉴权 → 限流 → 选号 → 转发 → 失败换号 → 记账。
@@ -186,6 +194,8 @@ function responseHeaders(
   up: Upstream,
   upstreamRes: Response,
   serviceTier?: "flex" | "default-fallback" | null,
+  upstreamModel?: string,
+  requestedModel?: string,
 ): Headers {
   const headers = new Headers();
   const contentType = upstreamRes.headers.get("content-type");
@@ -194,6 +204,9 @@ function responseHeaders(
   headers.set("x-accel-buffering", "no");
   headers.set("x-ai-proxy-upstream", up.id);
   if (serviceTier) headers.set("x-ai-proxy-service-tier", serviceTier);
+  if (upstreamModel && requestedModel && upstreamModel !== requestedModel) {
+    headers.set("x-ai-proxy-upstream-model", upstreamModel);
+  }
   return headers;
 }
 
@@ -235,6 +248,85 @@ export function injectServiceTier(rawBody: string, tier: string): string {
   const field = `"service_tier":${JSON.stringify(tier)}`;
   if (/^\{\s*\}$/.test(trimmed)) return `{${field}}`;
   return `${trimmed.slice(0, -1)},${field}}`;
+}
+
+function scanJsonStringEnd(s: string, openQuote: number): number {
+  for (let i = openQuote + 1; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    if (ch === 92) {
+      i += 1;
+      continue;
+    }
+    if (ch === 34) return i;
+  }
+  return -1;
+}
+
+function skipWs(s: string, from: number): number {
+  let i = from;
+  while (i < s.length) {
+    const ch = s.charCodeAt(i);
+    if (ch === 32 || ch === 9 || ch === 10 || ch === 13) i += 1;
+    else break;
+  }
+  return i;
+}
+
+function findTopLevelModelValueSpan(rawBody: string): { start: number; end: number } | null {
+  let depth = 0;
+  for (let i = 0; i < rawBody.length; i++) {
+    const ch = rawBody.charCodeAt(i);
+    if (ch === 34) {
+      const strEnd = scanJsonStringEnd(rawBody, i);
+      if (strEnd < 0) return null;
+      if (depth === 1) {
+        const colonIdx = skipWs(rawBody, strEnd + 1);
+        if (colonIdx < rawBody.length && rawBody.charCodeAt(colonIdx) === 58) {
+          let isModelKey = strEnd - i === 6 && rawBody.startsWith('"model"', i);
+          if (!isModelKey && rawBody.indexOf("\\", i) > i && rawBody.indexOf("\\", i) < strEnd) {
+            try {
+              isModelKey = JSON.parse(rawBody.slice(i, strEnd + 1)) === "model";
+            } catch {
+              isModelKey = false;
+            }
+          }
+          if (isModelKey) {
+            const valStart = skipWs(rawBody, colonIdx + 1);
+            if (valStart < rawBody.length && rawBody.charCodeAt(valStart) === 34) {
+              const valEnd = scanJsonStringEnd(rawBody, valStart);
+              return valEnd >= 0 ? { start: valStart, end: valEnd } : null;
+            }
+            return null;
+          }
+        }
+      }
+      i = strEnd;
+    } else if (ch === 123 || ch === 91) {
+      depth += 1;
+    } else if (ch === 125 || ch === 93) {
+      depth -= 1;
+    }
+  }
+  return null;
+}
+
+/** 将请求体顶层的 "model" 字段替换为上游实际模型名，避免对含大 Base64 图片的请求体做二次 parse/stringify。 */
+export function rewriteModelInBody(rawBody: string, toModel: string): string {
+  if (!rawBody || !toModel) return rawBody;
+  const span = findTopLevelModelValueSpan(rawBody);
+  if (span) {
+    return `${rawBody.slice(0, span.start)}${JSON.stringify(toModel)}${rawBody.slice(span.end + 1)}`;
+  }
+  try {
+    const parsed = JSON.parse(rawBody);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      (parsed as Record<string, unknown>).model = toModel;
+      return JSON.stringify(parsed);
+    }
+  } catch {
+    // 非法 JSON 原样返回
+  }
+  return rawBody;
 }
 
 /** 在独立作用域内解析并提取请求元数据，确保解析出的大 JSON 对象（含 Base64 图片）立刻可被新生代 GC 回收。 */
@@ -407,6 +499,11 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         lastError = "客户端取消请求";
         break;
       }
+      // 前面已有上游尝试失败（如 429/5xx/网络错），重试排除后没有其他匹配上游时，
+      // 保留前一次真实的上游错误码与错误信息，不覆盖成 503「没有上游提供该模型」。
+      if (excluded.size > 0 && (picked.reason === "no_model" || picked.reason === "no_upstream")) {
+        break;
+      }
       lastError = reasonMessage(picked.reason);
       if (picked.reason === "all_slope_limited") {
         lastStatus = 429;
@@ -421,6 +518,11 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     lastUpId = up.id;
     const url = upstreamUrl(up, options.path);
     const hasBody = Boolean(rawBody && req.method !== "GET" && req.method !== "HEAD");
+    const upstreamModel = model ? resolveUpstreamModel(up, model) : "";
+    const baseBody =
+      hasBody && upstreamModel && upstreamModel !== model
+        ? rewriteModelInBody(rawBody ?? "", upstreamModel)
+        : (rawBody ?? "");
     const canAutoFlex =
       !up.quota &&
       up.flexEnabled &&
@@ -428,7 +530,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       hasBody &&
       canInjectFlex;
 
-    let sentBody: string | null = rawBody;
+    let sentBody: string | null = baseBody;
     let usedTier: "flex" | "default-fallback" | null = null;
     let upstreamRes: Response | null = null;
     let prefetchedErrText: string | null = null;
@@ -436,7 +538,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     let needFallback = false;
 
     if (canAutoFlex) {
-      const flexBody = injectServiceTier(rawBody ?? "", "flex");
+      const flexBody = injectServiceTier(baseBody, "flex");
       const flexHeaders = buildRequestHeaders(req, up);
       if (settings.flex.maxWaitTimeoutMs > 0 && !flexHeaders.has("x-ark-max-wait-timeout-ms")) {
         flexHeaders.set("X-Ark-Max-Wait-Timeout-Ms", String(settings.flex.maxWaitTimeoutMs));
@@ -485,13 +587,13 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         flexFallbacks += 1;
         usedTier = "default-fallback";
       }
-      sentBody = rawBody;
+      sentBody = baseBody;
       const headers = buildRequestHeaders(req, up);
       try {
         upstreamRes = await fetch(url, {
           method: req.method,
           headers,
-          body: hasBody ? (rawBody ?? undefined) : undefined,
+          body: hasBody ? baseBody : undefined,
           signal: req.signal,
         });
       } catch (err) {
@@ -532,7 +634,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     }
 
     // 走到这里说明这次请求有结果了：成功或者是一个不该重试的 4xx。
-    const headersOut = responseHeaders(up, upstreamRes, usedTier);
+    const headersOut = responseHeaders(up, upstreamRes, usedTier, upstreamModel, model);
     const okStatus = upstreamRes.status;
 
     if (!streamRequested || !upstreamRes.body || prefetchedErrText !== null) {

@@ -10,7 +10,14 @@
 import assert from "node:assert/strict";
 import { lineScanner, prepareTraceBody } from "../lib/stream";
 import { generateLogId } from "../lib/mysql";
-import { handleProxy, injectServiceTier, parseCooldownMs, sessionHash, shouldFallbackFromFlex } from "../lib/forward";
+import {
+  handleProxy,
+  injectServiceTier,
+  parseCooldownMs,
+  rewriteModelInBody,
+  sessionHash,
+  shouldFallbackFromFlex,
+} from "../lib/forward";
 import {
   checkSlopeLimit,
   keyAcquire,
@@ -32,10 +39,15 @@ import {
   isFlexWindowActive,
   mergeBuckets,
   normalizeConfig,
+  resolveUpstreamModel,
+  upstreamSupportsModel,
 } from "../lib/types";
 import { formatCost } from "../lib/format";
 import { authHint } from "../lib/hints";
 import { signRequest, fetchVolcengineQuota, listAgentPlanModels } from "../lib/quota/volcengine";
+
+// 隔离本地 .env.local 中的 MYSQL_URL，避免跑自检时把测试请求写入线上/本地库
+delete process.env.MYSQL_URL;
 
 let passed = 0;
 function check(name: string, fn: () => void) {
@@ -1235,6 +1247,128 @@ await checkAsync("handleProxy 触发斜率时自动匀速排队放行，不直�
     globalThis.fetch = prevFetch;
     storeObj.config = prevConfig;
     resetSlopeState();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 14. 上游模型映射（modelMap）与 failover 错误码保留
+// ---------------------------------------------------------------------------
+
+check("normalizeUpstream 与 upstreamSupportsModel/resolveUpstreamModel 校验", () => {
+  const cfg = normalizeConfig({
+    upstreams: [
+      up("m_plain"),
+      up("m_mapped", {
+        models: ["doubao-seed-2-1-lite-260915"],
+        modelMap: { " doubao-seed-2.1-lite ": " doubao-seed-2-1-lite-260915 ", "empty": "  " },
+      }),
+    ],
+  });
+  assert.deepEqual(cfg.upstreams[0].modelMap, {});
+  assert.deepEqual(cfg.upstreams[1].modelMap, { "doubao-seed-2.1-lite": "doubao-seed-2-1-lite-260915" });
+  assert.equal(upstreamSupportsModel(cfg.upstreams[1], "doubao-seed-2.1-lite"), true);
+  assert.equal(upstreamSupportsModel(cfg.upstreams[1], "doubao-seed-2-1-lite-260915"), true);
+  assert.equal(upstreamSupportsModel(cfg.upstreams[1], "unknown"), false);
+  assert.equal(resolveUpstreamModel(cfg.upstreams[1], "doubao-seed-2.1-lite"), "doubao-seed-2-1-lite-260915");
+  assert.equal(resolveUpstreamModel(cfg.upstreams[1], "other"), "other");
+});
+
+check("rewriteModelInBody 仅替换顶层 model 字段且与 injectServiceTier 兼容", () => {
+  const input = JSON.stringify({
+    messages: [{ role: "user", content: 'nested "model":"should-stay" text' }],
+    model: "doubao-seed-2.1-lite",
+    temperature: 0.2,
+  });
+  const rewritten = rewriteModelInBody(input, "doubao-seed-2-1-lite-260915");
+  const parsed = JSON.parse(rewritten) as { model: string; messages: { content: string }[]; temperature: number };
+  assert.equal(parsed.model, "doubao-seed-2-1-lite-260915");
+  assert.equal(parsed.messages[0].content, 'nested "model":"should-stay" text');
+  assert.equal(parsed.temperature, 0.2);
+
+  const withFlex = JSON.parse(injectServiceTier(rewritten, "flex")) as { model: string; service_tier: string };
+  assert.equal(withFlex.model, "doubao-seed-2-1-lite-260915");
+  assert.equal(withFlex.service_tier, "flex");
+});
+
+await checkAsync("handleProxy 套餐 429 后经 modelMap 切到按量付费，且无备用时不覆盖错误码", async () => {
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+  const prevFetch = globalThis.fetch;
+
+  const mkCfg = (withMapping: boolean) =>
+    normalizeConfig({
+      settings: {
+        maxAttempts: 3,
+        trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+        traffic: { enabled: false },
+        weights: { priority: 100, load: 0, quota: 0, errorRate: 0, topK: 1 },
+      },
+      upstreams: [
+        up(withMapping ? "map_plan" : "nomodel_plan", {
+          priority: 10,
+          models: ["doubao-seed-2.1-lite"],
+        }),
+        up(withMapping ? "map_payg" : "nomodel_other", {
+          priority: 100,
+          models: ["doubao-seed-2-1-lite-260915"],
+          ...(withMapping ? { modelMap: { "doubao-seed-2.1-lite": "doubao-seed-2-1-lite-260915" } } : {}),
+        }),
+      ],
+      keys: [{ id: "k_map", name: "map-test", key: "sk-map-test", enabled: true }],
+    });
+
+  try {
+    const seen: { url: string; model: string }[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+      seen.push({ url, model: body.model ?? "" });
+      if (seen.length === 1) {
+        return new Response('{"error":{"message":"plan 429 rate limited"}}', { status: 429 });
+      }
+      return Response.json({
+        id: "resp_mapped",
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+        choices: [{ message: { role: "assistant", content: "ok" } }],
+      });
+    }) as unknown as typeof fetch;
+
+    const mkReq = (modelName = "doubao-seed-2.1-lite") =>
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-map-test" },
+        body: JSON.stringify({ model: modelName, messages: [{ role: "user", content: "hi" }] }),
+      });
+
+    // 1. 主上游 429 → 故障转移到配置了 modelMap 的按量付费上游并改写 model
+    storeObj.config = mkCfg(true);
+    seen.length = 0;
+    const okRes = await handleProxy(mkReq(), { path: "/chat/completions" });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("x-ai-proxy-upstream"), "map_payg");
+    assert.equal(okRes.headers.get("x-ai-proxy-upstream-model"), "doubao-seed-2-1-lite-260915");
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].model, "doubao-seed-2.1-lite");
+    assert.equal(seen[1].model, "doubao-seed-2-1-lite-260915");
+
+    // 2. 主上游 429 且无备用匹配上游 → 保留 429 错误码而非覆盖为 503「没有上游提供该模型」
+    storeObj.config = mkCfg(false);
+    seen.length = 0;
+    const errRes = await handleProxy(mkReq(), { path: "/chat/completions" });
+    assert.equal(errRes.status, 429);
+    const errJson = (await errRes.json()) as { error?: { message?: string } };
+    assert.match(errJson.error?.message ?? "", /plan 429 rate limited/);
+
+    // 3. 首次选号就没有任何上游支持该模型 → 仍返回「没有上游提供该模型」
+    const noModelRes = await handleProxy(mkReq("non-existent-model"), { path: "/chat/completions" });
+    assert.equal(noModelRes.status, 502);
+    const noModelJson = (await noModelRes.json()) as { error?: { message?: string } };
+    assert.match(noModelJson.error?.message ?? "", /没有上游提供该模型/);
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
   }
 });
 

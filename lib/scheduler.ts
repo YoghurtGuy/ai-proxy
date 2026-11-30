@@ -1,5 +1,5 @@
 import type { Config, DownstreamKey, QuotaSnapshot, TrafficSettings, Upstream } from "./types";
-import { modelAllowed } from "./types";
+import { modelAllowed, resolveUpstreamModel, upstreamSupportsModel } from "./types";
 
 /**
  * 调度器。全部状态在内存里，Node 单线程执行，所以「选号 + 占槽」是原子的。
@@ -558,11 +558,12 @@ export function selectAndAcquire(
     return { up: null, reason: config.upstreams.length === 0 ? "no_upstream" : "no_upstream" };
   }
 
-  const forModel = enabled.filter((u) => modelAllowed(u.models, model));
+  const forModel = enabled.filter((u) => upstreamSupportsModel(u, model));
   if (forModel.length === 0) return { up: null, reason: "no_model" };
 
   for (const u of forModel) {
-    upState(u.id).models = u.models;
+    const aliases = Object.keys(u.modelMap ?? {});
+    upState(u.id).models = aliases.length > 0 ? [...u.models, ...aliases] : u.models;
   }
 
   let minSlopeRetryMs = Infinity;
@@ -570,7 +571,7 @@ export function selectAndAcquire(
   const available = forModel.filter((u) => {
     const s = upState(u.id);
     if (s.cooldownUntil > now || quotaBlocks(u, s)) return false;
-    const slope = peekSlopeLimit(slopeScope(u.id, model), traffic, now);
+    const slope = peekSlopeLimit(slopeScope(u.id, resolveUpstreamModel(u, model)), traffic, now);
     if (s.inflight >= u.concurrency) {
       if (slope.allowed) anyOnlyBusy = true;
       else minSlopeRetryMs = Math.min(minSlopeRetryMs, slope.retryAfterMs);
@@ -610,7 +611,7 @@ export function selectAndAcquire(
     if (stickyCandidate) {
       const s = upState(stickyCandidate.id);
       s.inflight += 1;
-      checkSlopeLimit(slopeScope(stickyCandidate.id, model), traffic, now);
+      checkSlopeLimit(slopeScope(stickyCandidate.id, resolveUpstreamModel(stickyCandidate, model)), traffic, now);
       stickySet(sessionHash, stickyCandidate.id, now);
       return { up: stickyCandidate, state: s, stickyHit: true };
     }
@@ -633,7 +634,7 @@ export function selectAndAcquire(
   const chosen = weightedPick(scored.slice(0, topK));
 
   chosen.state.inflight += 1;
-  checkSlopeLimit(slopeScope(chosen.up.id, model), traffic, now);
+  checkSlopeLimit(slopeScope(chosen.up.id, resolveUpstreamModel(chosen.up, model)), traffic, now);
   if (sessionHash) stickySet(sessionHash, chosen.up.id, now);
   return { up: chosen.up, state: chosen.state, stickyHit: false };
 }

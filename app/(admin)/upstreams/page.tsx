@@ -41,6 +41,7 @@ interface FormState {
   baseUrl: string;
   apiKey: string;
   modelsText: string;
+  modelMapText: string;
   priority: string;
   concurrency: string;
   enabled: boolean;
@@ -58,6 +59,7 @@ const EMPTY_FORM: FormState = {
   baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
   apiKey: "",
   modelsText: "*",
+  modelMapText: "",
   priority: "50",
   concurrency: "8",
   enabled: true,
@@ -69,6 +71,30 @@ const EMPTY_FORM: FormState = {
   minRemainingPct: "5",
 };
 
+function formatModelMap(map?: Record<string, string>): string {
+  if (!map) return "";
+  return Object.entries(map)
+    .map(([from, to]) => `${from}=${to}`)
+    .join("\n");
+}
+
+function parseModelMap(text: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const arrowIdx = line.indexOf("->");
+    const eqIdx = line.indexOf("=");
+    const sepIdx = arrowIdx >= 0 ? arrowIdx : eqIdx;
+    const sepLen = arrowIdx >= 0 ? 2 : 1;
+    if (sepIdx <= 0) continue;
+    const from = line.slice(0, sepIdx).trim();
+    const to = line.slice(sepIdx + sepLen).trim();
+    if (from && to) out[from] = to;
+  }
+  return out;
+}
+
 function toForm(up: UpstreamRow): FormState {
   return {
     id: up.id,
@@ -76,6 +102,7 @@ function toForm(up: UpstreamRow): FormState {
     baseUrl: up.baseUrl,
     apiKey: up.apiKey,
     modelsText: up.models.join(", "),
+    modelMapText: formatModelMap(up.modelMap),
     priority: String(up.priority),
     concurrency: String(up.concurrency),
     enabled: up.enabled,
@@ -98,6 +125,7 @@ function payloadOf(form: FormState) {
     baseUrl: form.baseUrl.trim(),
     apiKey: form.apiKey.trim(),
     models: models.length ? models : ["*"],
+    modelMap: parseModelMap(form.modelMapText),
     priority: Number(form.priority) || 50,
     concurrency: Number(form.concurrency) || 8,
     enabled: form.enabled,
@@ -313,13 +341,29 @@ export default function UpstreamsPage() {
                         </div>
                       </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
-                        <div className="max-w-[220px] truncate" title={up.models.join("\n")}>
-                          {up.models.includes("*")
-                            ? "全部"
-                            : up.models.length <= 3
-                              ? up.models.join(", ")
-                              : `${up.models.length} 个模型`}
-                        </div>
+                        {(() => {
+                          const mapEntries = Object.entries(up.modelMap ?? {});
+                          const titleLines = [
+                            ...up.models,
+                            ...mapEntries.map(([from, to]) => `${from} -> ${to}`),
+                          ];
+                          return (
+                            <div className="flex flex-col gap-0.5">
+                              <div className="max-w-[220px] truncate" title={titleLines.join("\n")}>
+                                {up.models.includes("*")
+                                  ? "全部"
+                                  : up.models.length <= 3
+                                    ? up.models.join(", ")
+                                    : `${up.models.length} 个模型`}
+                              </div>
+                              {mapEntries.length > 0 ? (
+                                <span className="text-[11px] text-muted-foreground/80">
+                                  含 {mapEntries.length} 条映射
+                                </span>
+                              ) : null}
+                            </div>
+                          );
+                        })()}
                       </TableCell>
                       <TableCell className="text-xs tabular-nums">
                         {up.priority} / {up.concurrency}
@@ -429,6 +473,20 @@ export default function UpstreamsPage() {
               />
               <span className="text-xs text-muted-foreground">
                 填 * 时会在请求 /v1/models 时实时探测；Agent Plan 上游需要填上 AK/SK 才能拉到真实模型列表
+              </span>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="up-model-map">模型映射（可选，每行一条：请求模型名=上游模型名）</Label>
+              <Textarea
+                id="up-model-map"
+                rows={3}
+                value={form.modelMapText}
+                onChange={(e) => set("modelMapText", e.target.value)}
+                placeholder="doubao-seed-2.1-lite=doubao-seed-2-1-lite-260915"
+              />
+              <span className="text-xs text-muted-foreground">
+                支持 = 或 -&gt; 分隔；命中的别名会自动加入该上游的可调度模型，转发时改写请求体里的 model 字段
               </span>
             </div>
 

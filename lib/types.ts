@@ -98,6 +98,8 @@ export interface Upstream {
   apiKey: string;
   /** 支持的上游模型名，["*"] 表示全部 */
   models: string[];
+  /** 模型名映射（客户端请求模型名 -> 发给该上游的实际模型名），例如 { "doubao-seed-2.1-lite": "doubao-seed-2-1-lite-260915" } */
+  modelMap: Record<string, string>;
   /** 数值越小越优先 */
   priority: number;
   /** 并发上限 */
@@ -296,6 +298,17 @@ export function modelAllowed(allowed: string[], model: string): boolean {
   return allowed.includes(model);
 }
 
+/** 判断上游是否支持某客户端模型名：命中 models 列表（含 "*"）或配置了对应 modelMap 别名均视为支持。 */
+export function upstreamSupportsModel(up: Pick<Upstream, "models" | "modelMap">, model: string): boolean {
+  if (modelAllowed(up.models, model)) return true;
+  return Boolean(up.modelMap && up.modelMap[model]);
+}
+
+/** 解析发给指定上游的实际模型名（未配置映射时原样返回）。 */
+export function resolveUpstreamModel(up: Pick<Upstream, "modelMap">, model: string): string {
+  return up.modelMap?.[model] || model;
+}
+
 /** 判断当前本地时间是否处于 Flex 自动开启窗口内（[startTime, endTime)，支持跨午夜；起止相同或留空视为全天）。 */
 export function isFlexWindowActive(flex: FlexSettings, now = Date.now()): boolean {
   if (!flex.enabled) return false;
@@ -450,6 +463,18 @@ export function normalizeKeyLimits(raw: unknown, where: string): KeyLimits {
   };
 }
 
+function normalizeModelMap(raw: unknown, where: string): Record<string, string> {
+  if (raw == null) return {};
+  const o = asObject(raw, where);
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(o)) {
+    const from = k.trim();
+    const to = asString(v, `${where}.${k}`).trim();
+    if (from && to) out[from] = to;
+  }
+  return out;
+}
+
 export function normalizeUpstream(raw: unknown, index: number): Upstream {
   const where = `upstreams[${index}]`;
   const o = asObject(raw, where);
@@ -477,6 +502,7 @@ export function normalizeUpstream(raw: unknown, index: number): Upstream {
     baseUrl: normalizeBaseUrl(asString(o.baseUrl, `${where}.baseUrl`, ""), `${where}.baseUrl`),
     apiKey: asString(o.apiKey, `${where}.apiKey`).trim(),
     models: asStringArray(o.models, `${where}.models`, ["*"]),
+    modelMap: normalizeModelMap(o.modelMap, `${where}.modelMap`),
     priority: asNumber(o.priority, `${where}.priority`, 50, 0, 1_000_000),
     concurrency: Math.round(asNumber(o.concurrency, `${where}.concurrency`, 8, 1, 10_000)),
     enabled: asBool(o.enabled, `${where}.enabled`, true),

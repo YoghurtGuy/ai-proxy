@@ -31,11 +31,12 @@ export async function GET(req: Request): Promise<Response> {
   const enabled = config.upstreams.filter((up) => up.enabled);
   const resolved = await Promise.all(
     enabled.map(async (up) => {
+      const aliases = Object.keys(up.modelMap ?? {});
       if (!up.models.includes("*")) {
-        return up.models;
+        return [...up.models, ...aliases];
       }
       const result = await listUpstreamModels(up);
-      return result.models;
+      return [...result.models, ...aliases];
     }),
   );
 

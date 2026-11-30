@@ -13,13 +13,16 @@ services:
     # 需要同目录下有 .env（cp .env.example .env 后改密码）
     env_file:
       - .env
+    environment:
+      # 显式提高 V8 老生代上限（Node 默认只给容器内存的 50%，带图高并发下容易 OOM），留 ~1G 给原生内存与 Buffer
+      NODE_OPTIONS: "--max-old-space-size=3072"
     volumes:
       - ai-proxy-data:/data
     deploy:
       replicas: 1
       resources:
         limits:
-          memory: 512M
+          memory: 4G
     # 请求明细是按天滚动的 JSONL，给日志驱动也加个上限，免得磁盘被吃满
     logging:
       driver: json-file

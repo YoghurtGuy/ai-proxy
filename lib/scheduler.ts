@@ -193,7 +193,7 @@ export function keyAcquire(key: DownstreamKey): boolean {
   const s = keyState(key.id);
   if (limit && s.inflight >= limit) return false;
   s.inflight += 1;
-  s.hits.push(Date.now());
+  if (key.limits.rpm > 0) s.hits.push(Date.now());
   return true;
 }
 

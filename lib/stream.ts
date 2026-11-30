@@ -43,8 +43,19 @@ export function prepareTraceBody(raw: string, maxBytes: number, redactBase64 = f
     ? raw.replace(BASE64_DATA_URI_RE, (m) => `[base64 omitted: ${m.length} chars]`)
     : raw;
   if (maxBytes <= 0) return { text: "", truncated: sanitized.length > 0 };
-  const buf = Buffer.from(sanitized, "utf8");
-  if (buf.length <= maxBytes) return { text: sanitized, truncated: false };
+  // 每个 UTF-16 码元最多编成 3 字节 UTF-8（代理对 2 码元编成 4 字节），长度*3 <= maxBytes 时必不超限，免分配 Buffer
+  if (sanitized.length * 3 <= maxBytes) return { text: sanitized, truncated: false };
+  // 每个 UTF-16 码元至少编成 1 字节 UTF-8；长度 <= maxBytes 时只需确认实际字节数
+  if (sanitized.length <= maxBytes && Buffer.byteLength(sanitized, "utf8") <= maxBytes) {
+    return { text: sanitized, truncated: false };
+  }
+  // 超过上限时，前 maxBytes 字节不可能落在超过 maxBytes 个码元之后，只编码前缀即可
+  let end = Math.min(sanitized.length, maxBytes);
+  if (end > 0 && end < sanitized.length) {
+    const code = sanitized.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end += 1;
+  }
+  const buf = Buffer.from(sanitized.slice(0, end), "utf8");
   const sliced = buf.subarray(0, maxBytes).toString("utf8").replace(/\uFFFD+$/, "");
   return { text: sliced, truncated: true };
 }

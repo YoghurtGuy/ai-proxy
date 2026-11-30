@@ -10,9 +10,11 @@
 import assert from "node:assert/strict";
 import { lineScanner, prepareTraceBody } from "../lib/stream";
 import { generateLogId } from "../lib/mysql";
-import { handleProxy, parseCooldownMs, sessionHash, shouldFallbackFromFlex } from "../lib/forward";
+import { handleProxy, injectServiceTier, parseCooldownMs, sessionHash, shouldFallbackFromFlex } from "../lib/forward";
 import {
   checkSlopeLimit,
+  keyAcquire,
+  keyRelease,
   markCooldown,
   releaseUpstream,
   resetSlopeState,
@@ -968,6 +970,72 @@ await checkAsync("handleProxy 自动注入 Flex 并在 429/408 时同上游回�
     globalThis.fetch = prevFetch;
     storeObj.config = prevConfig;
   }
+});
+
+// ---------------------------------------------------------------------------
+// 12. 内存优化：零拷贝注入、prepareTraceBody 分段截断、rpm=0 不堆积 hits
+// ---------------------------------------------------------------------------
+
+check("injectServiceTier 正确向 JSON 对象追加 service_tier", () => {
+  assert.deepEqual(JSON.parse(injectServiceTier('{"model":"m","messages":[]}', "flex")), {
+    model: "m",
+    messages: [],
+    service_tier: "flex",
+  });
+  assert.deepEqual(JSON.parse(injectServiceTier(' \n {"model":"m"} \t ', "flex")), {
+    model: "m",
+    service_tier: "flex",
+  });
+  assert.deepEqual(JSON.parse(injectServiceTier("{}", "flex")), { service_tier: "flex" });
+  assert.deepEqual(JSON.parse(injectServiceTier("{   }", "flex")), { service_tier: "flex" });
+});
+
+check("prepareTraceBody 快路径、精确边界与 4 字节代理对截断", () => {
+  // 短字符串快路径（length * 3 <= maxBytes）
+  assert.deepEqual(prepareTraceBody("hello", 30), { text: "hello", truncated: false });
+
+  // 中文多字节刚好踩在上限字节边界（"你好" = 6 字节）
+  assert.deepEqual(prepareTraceBody("你好", 6), { text: "你好", truncated: false });
+  assert.deepEqual(prepareTraceBody("你好", 5), { text: "你", truncated: true });
+
+  // 4 字节 emoji 代理对截断，不产生孤立代理码元或 \uFFFD
+  const emojiCut = prepareTraceBody("😀😀😀", 5);
+  assert.equal(emojiCut.text, "😀");
+  assert.equal(emojiCut.truncated, true);
+
+  // 超大字符串截断时结果字节不超限且末尾无替换符
+  const big = "中a".repeat(2000);
+  const bigCut = prepareTraceBody(big, 100);
+  assert.equal(bigCut.truncated, true);
+  assert.ok(Buffer.byteLength(bigCut.text, "utf8") <= 100);
+  assert.equal(bigCut.text.includes("\uFFFD"), false);
+});
+
+check("keyAcquire 在 rpm=0 时不堆积 hits，在 rpm>0 时记录时间窗", () => {
+  const gRuntime = globalThis as unknown as {
+    __aiProxyRuntime?: { keys: Map<string, { inflight: number; hits: number[] }> };
+  };
+  const noRpmKey = {
+    id: "k_no_rpm",
+    name: "no-rpm",
+    key: "sk-no-rpm",
+    enabled: true,
+    limits: { rpm: 0, concurrency: 0, dailyRequests: 0, dailyTokens: 0, allowedModels: ["*"], expiresAt: null },
+  };
+  for (let i = 0; i < 5; i++) {
+    assert.equal(keyAcquire(noRpmKey), true);
+    keyRelease(noRpmKey.id);
+  }
+  assert.equal(gRuntime.__aiProxyRuntime?.keys.get("k_no_rpm")?.hits.length, 0);
+
+  const withRpmKey = {
+    ...noRpmKey,
+    id: "k_with_rpm",
+    limits: { ...noRpmKey.limits, rpm: 10 },
+  };
+  assert.equal(keyAcquire(withRpmKey), true);
+  keyRelease(withRpmKey.id);
+  assert.equal(gRuntime.__aiProxyRuntime?.keys.get("k_with_rpm")?.hits.length, 1);
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，有失败" : ""}`);

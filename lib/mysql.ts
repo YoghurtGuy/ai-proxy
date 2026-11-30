@@ -1,7 +1,10 @@
 import crypto from "node:crypto";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzipSync, gzip } from "node:zlib";
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import type { Bucket, Config, RequestLogLine } from "./types";
+
+const gzipAsync = promisify(gzip);
 
 /**
  * 异步批量写入 MySQL：
@@ -365,9 +368,15 @@ async function flushOnce(): Promise<void> {
   }
 
   while (state.queue.length > 0) {
-    const batch = state.queue.splice(0, FLUSH_ITEMS);
+    const batch: QueuedEntry[] = [];
     let batchBytes = 0;
-    for (const item of batch) batchBytes += item.bytes;
+    while (state.queue.length > 0 && batch.length < FLUSH_ITEMS) {
+      const next = state.queue[0];
+      if (batch.length > 0 && batchBytes + next.bytes > FLUSH_BYTES) break;
+      state.queue.shift();
+      batch.push(next);
+      batchBytes += next.bytes;
+    }
     state.queueBytes = Math.max(0, state.queueBytes - batchBytes);
 
     const logRows = batch.map(({ line, body }) => [
@@ -393,9 +402,11 @@ async function flushOnce(): Promise<void> {
       const item = batch[i];
       if (!item.body) continue;
       const logId = logRows[i][0] as string;
-      const reqGz = item.body.req ? gzipSync(Buffer.from(item.body.req, "utf8")) : null;
-      const respGz = item.body.resp ? gzipSync(Buffer.from(item.body.resp, "utf8")) : null;
-      bodyRows.push([logId, item.line.ts, reqGz, respGz, item.body.truncated ? 1 : 0]);
+      const truncated = item.body.truncated ? 1 : 0;
+      const reqGz = item.body.req ? await gzipAsync(Buffer.from(item.body.req, "utf8")) : null;
+      const respGz = item.body.resp ? await gzipAsync(Buffer.from(item.body.resp, "utf8")) : null;
+      item.body = null;
+      bodyRows.push([logId, item.line.ts, reqGz, respGz, truncated]);
     }
 
     try {

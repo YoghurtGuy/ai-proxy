@@ -220,6 +220,54 @@ interface ProxyOptions {
   requireModel?: boolean;
 }
 
+interface RequestMeta {
+  model: string;
+  stream: boolean;
+  hash: string;
+  canInjectFlex: boolean;
+}
+
+/** 在已校验为 JSON 对象的请求体末尾安全追加 service_tier 字段，避免大请求体（如 Base64 图片）二次 parse/stringify。 */
+export function injectServiceTier(rawBody: string, tier: string): string {
+  const trimmed = rawBody.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return rawBody;
+  const field = `"service_tier":${JSON.stringify(tier)}`;
+  if (/^\{\s*\}$/.test(trimmed)) return `{${field}}`;
+  return `${trimmed.slice(0, -1)},${field}}`;
+}
+
+/** 在独立作用域内解析并提取请求元数据，确保解析出的大 JSON 对象（含 Base64 图片）立刻可被新生代 GC 回收。 */
+function extractRequestMeta(rawBody: string, keyId: string): RequestMeta | null {
+  if (!rawBody) {
+    return { model: "", stream: false, hash: "", canInjectFlex: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return null;
+  }
+  const isPlainObject = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
+  const obj = isPlainObject ? (parsed as Record<string, unknown>) : null;
+  const model = obj && typeof obj.model === "string" ? obj.model : "";
+  const stream = Boolean(obj && obj.stream);
+  const hash = model ? sessionHash(keyId, parsed) : "";
+  const canInjectFlex = Boolean(obj && obj.service_tier === undefined);
+  return { model, stream, hash, canInjectFlex };
+}
+
+function buildTraceBody(
+  reqBodyText: string,
+  respText: string,
+  respTruncated: boolean,
+  maxBodyBytes: number,
+  redactBase64: boolean,
+): TraceBodyInput | null {
+  const reqPrep = reqBodyText ? prepareTraceBody(reqBodyText, maxBodyBytes, redactBase64) : { text: "", truncated: false };
+  if (!reqPrep.text && !respText) return null;
+  return { req: reqPrep.text, resp: respText, truncated: reqPrep.truncated || respTruncated };
+}
+
 export async function handleProxy(req: Request, options: ProxyOptions): Promise<Response> {
   const config = await getConfig();
   const settings = config.settings;
@@ -235,20 +283,13 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     if (Number.isFinite(exp) && exp <= Date.now()) return jsonError(403, "该 API key 已过期", "key_expired");
   }
 
-  const rawBody = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
-  let parsedBody: unknown = null;
-  if (rawBody) {
-    try {
-      parsedBody = JSON.parse(rawBody);
-    } catch {
-      return jsonError(400, "请求体不是合法 JSON", "invalid_body");
-    }
+  let rawBody: string | null = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
+  const meta = extractRequestMeta(rawBody, key.id);
+  if (!meta) {
+    return jsonError(400, "请求体不是合法 JSON", "invalid_body");
   }
 
-  const model =
-    parsedBody && typeof parsedBody === "object" && typeof (parsedBody as Record<string, unknown>).model === "string"
-      ? ((parsedBody as Record<string, unknown>).model as string)
-      : "";
+  const { model, stream: streamRequested, hash, canInjectFlex } = meta;
 
   if (options.requireModel !== false && !model) {
     return jsonError(400, "请求体缺少 model 字段", "missing_model");
@@ -279,9 +320,6 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     return jsonError(429, "该 key 并发数已满", "concurrency_limited");
   }
 
-  const streamRequested =
-    Boolean(parsedBody && typeof parsedBody === "object" && (parsedBody as Record<string, unknown>).stream);
-  const hash = model ? sessionHash(key.id, parsedBody) : "";
   const excluded = new Set<string>();
   const startedAt = Date.now();
 
@@ -296,12 +334,6 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   const traceEnabled = settings.trace.enabled && isMysqlConfigured();
   const maxBodyBytes = settings.trace.maxBodyKb * 1024;
   const redactBase64 = settings.trace.redactBase64;
-  const buildTrace = (respText: string, respTruncated = false, reqBodyText = rawBody): TraceBodyInput | null => {
-    if (!traceEnabled) return null;
-    const reqPrep = reqBodyText ? prepareTraceBody(reqBodyText, maxBodyBytes, redactBase64) : { text: "", truncated: false };
-    if (!reqPrep.text && !respText) return null;
-    return { req: reqPrep.text, resp: respText, truncated: reqPrep.truncated || respTruncated };
-  };
 
   const record = (
     upId: string,
@@ -368,12 +400,9 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       up.flexEnabled &&
       isFlexWindowActive(settings.flex) &&
       hasBody &&
-      parsedBody !== null &&
-      typeof parsedBody === "object" &&
-      !Array.isArray(parsedBody) &&
-      (parsedBody as Record<string, unknown>).service_tier === undefined;
+      canInjectFlex;
 
-    let sentBody = rawBody;
+    let sentBody: string | null = rawBody;
     let usedTier: "flex" | "default-fallback" | null = null;
     let upstreamRes: Response | null = null;
     let prefetchedErrText: string | null = null;
@@ -381,7 +410,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     let needFallback = false;
 
     if (canAutoFlex) {
-      const flexBody = JSON.stringify({ ...(parsedBody as Record<string, unknown>), service_tier: "flex" });
+      const flexBody = injectServiceTier(rawBody ?? "", "flex");
       const flexHeaders = buildRequestHeaders(req, up);
       if (settings.flex.maxWaitTimeoutMs > 0 && !flexHeaders.has("x-ark-max-wait-timeout-ms")) {
         flexHeaders.set("X-Ark-Max-Wait-Timeout-Ms", String(settings.flex.maxWaitTimeoutMs));
@@ -436,7 +465,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         upstreamRes = await fetch(url, {
           method: req.method,
           headers,
-          body: hasBody ? rawBody : undefined,
+          body: hasBody ? (rawBody ?? undefined) : undefined,
           signal: req.signal,
         });
       } catch (err) {
@@ -487,6 +516,11 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       releaseKeyOnce();
       if (okStatus < 400) markSuccess(up.id, Date.now() - startedAt);
       const respPrep = traceEnabled ? prepareTraceBody(text, maxBodyBytes, redactBase64) : null;
+      const traceBody = respPrep
+        ? buildTraceBody(sentBody ?? "", respPrep.text, respPrep.truncated, maxBodyBytes, redactBase64)
+        : null;
+      rawBody = null;
+      sentBody = null;
       record(
         up.id,
         okStatus,
@@ -494,10 +528,15 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         0,
         attempt + flexFallbacks,
         okStatus >= 400 ? text.slice(0, 200) : null,
-        respPrep ? buildTrace(respPrep.text, respPrep.truncated, sentBody) : null,
+        traceBody,
       );
       return new Response(text, { status: okStatus, headers: headersOut });
     }
+
+    // 流式响应前提前截断/脱敏请求体并立即释放原始大字符串，避免整个流期间常驻内存
+    const reqTrace = traceEnabled && sentBody ? prepareTraceBody(sentBody, maxBodyBytes, redactBase64) : null;
+    rawBody = null;
+    sentBody = null;
 
     let firstByteAt = 0;
     const tapped = tapStream(upstreamRes.body, {
@@ -509,9 +548,15 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         releaseUpstream(up.id);
         releaseKeyOnce();
         if (completed && okStatus < 400) markSuccess(up.id, Date.now() - startedAt);
-        const traceBody = traceEnabled
-          ? buildTrace(captured ? JSON.stringify(captured) : "", Boolean(captured?.truncated), sentBody)
-          : null;
+        const respText = captured ? JSON.stringify(captured) : "";
+        const traceBody =
+          traceEnabled && (reqTrace?.text || respText)
+            ? {
+                req: reqTrace?.text ?? "",
+                resp: respText,
+                truncated: Boolean(reqTrace?.truncated || captured?.truncated),
+              }
+            : null;
         record(
           up.id,
           okStatus,
@@ -528,6 +573,10 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
 
   releaseKeyOnce();
   const errPrep = traceEnabled && lastError ? prepareTraceBody(lastError, maxBodyBytes, redactBase64) : null;
+  const traceBody = traceEnabled
+    ? buildTraceBody(rawBody ?? "", errPrep?.text ?? "", Boolean(errPrep?.truncated), maxBodyBytes, redactBase64)
+    : null;
+  rawBody = null;
   record(
     lastUpId,
     lastStatus,
@@ -535,7 +584,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     0,
     settings.maxAttempts + flexFallbacks,
     lastError,
-    traceEnabled ? buildTrace(errPrep?.text ?? "", Boolean(errPrep?.truncated)) : null,
+    traceBody,
   );
   if (slopeRetryAfterSec !== undefined) {
     return jsonError(429, lastError, "slope_limited", { "retry-after": String(slopeRetryAfterSec) });

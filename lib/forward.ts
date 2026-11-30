@@ -8,6 +8,7 @@ import {
   markSuccess,
   releaseUpstream,
   selectAndAcquire,
+  waitForSlopeSlot,
   waitForUpstreamSlot,
 } from "./scheduler";
 import { isMysqlConfigured, type TraceBodyInput } from "./mysql";
@@ -372,15 +373,40 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
 
   for (let attempt = 0; attempt < settings.maxAttempts; attempt++) {
     let picked = selectAndAcquire(config, model, hash, excluded);
-    if (!picked.up && picked.reason === "all_busy" && settings.traffic.enabled && settings.traffic.burstQueueWaitMs > 0) {
-      const deadline = Date.now() + settings.traffic.burstQueueWaitMs;
-      while (!picked.up && picked.reason === "all_busy" && Date.now() < deadline && !req.signal.aborted) {
-        const woken = await waitForUpstreamSlot(model, settings.traffic, req.signal);
-        if (!woken) break;
-        picked = selectAndAcquire(config, model, hash, excluded);
+    if (
+      !picked.up &&
+      settings.traffic.enabled &&
+      (picked.reason === "all_busy" || picked.reason === "all_slope_limited")
+    ) {
+      const busyDeadline = Date.now() + settings.traffic.burstQueueWaitMs;
+      const slopeDeadline = Date.now() + settings.traffic.slopeQueueWaitMs;
+      let slopeRequeue = false;
+      while (!picked.up && !req.signal.aborted) {
+        if (picked.reason === "all_busy") {
+          const remain = busyDeadline - Date.now();
+          if (remain <= 0 || settings.traffic.burstQueueMaxSize <= 0) break;
+          const woken = await waitForUpstreamSlot(model, settings.traffic, req.signal, remain);
+          if (!woken) break;
+          picked = selectAndAcquire(config, model, hash, excluded);
+        } else if (picked.reason === "all_slope_limited") {
+          const remain = slopeDeadline - Date.now();
+          if (remain <= 0 || settings.traffic.slopeQueueMaxSize <= 0) break;
+          const delayMs = picked.retryAfterMs ?? (picked.retryAfterSec ?? 1) * 1000;
+          const woken = await waitForSlopeSlot(model, delayMs, settings.traffic, req.signal, remain, slopeRequeue);
+          if (!woken) break;
+          slopeRequeue = true;
+          picked = selectAndAcquire(config, model, hash, excluded);
+        } else {
+          break;
+        }
       }
     }
     if (!picked.up) {
+      if (req.signal.aborted) {
+        lastStatus = 499;
+        lastError = "客户端取消请求";
+        break;
+      }
       lastError = reasonMessage(picked.reason);
       if (picked.reason === "all_slope_limited") {
         lastStatus = 429;

@@ -27,6 +27,8 @@ type NumericKey =
   | "traffic.slopeWindowSec"
   | "traffic.slopeMaxGrowthRatio"
   | "traffic.slopeMinBaseline"
+  | "traffic.slopeQueueWaitMs"
+  | "traffic.slopeQueueMaxSize"
   | "trace.maxBodyKb"
   | "flex.maxWaitTimeoutMs";
 
@@ -59,6 +61,8 @@ function toForm(settings: Settings): Form {
     "traffic.slopeWindowSec": String(settings.traffic.slopeWindowSec),
     "traffic.slopeMaxGrowthRatio": String(settings.traffic.slopeMaxGrowthRatio),
     "traffic.slopeMinBaseline": String(settings.traffic.slopeMinBaseline),
+    "traffic.slopeQueueWaitMs": String(settings.traffic.slopeQueueWaitMs),
+    "traffic.slopeQueueMaxSize": String(settings.traffic.slopeQueueMaxSize),
     "trace.enabled": settings.trace.enabled,
     "trace.maxBodyKb": String(settings.trace.maxBodyKb),
     "trace.redactBase64": settings.trace.redactBase64,
@@ -93,6 +97,8 @@ function payloadOf(form: Form): Settings {
       slopeWindowSec: n("traffic.slopeWindowSec"),
       slopeMaxGrowthRatio: n("traffic.slopeMaxGrowthRatio"),
       slopeMinBaseline: n("traffic.slopeMinBaseline"),
+      slopeQueueWaitMs: n("traffic.slopeQueueWaitMs"),
+      slopeQueueMaxSize: n("traffic.slopeQueueMaxSize"),
     },
     trace: {
       enabled: form["trace.enabled"],
@@ -257,7 +263,7 @@ export default function SettingsPage() {
           <div className="flex items-center justify-between gap-4">
             <div>
               <CardTitle>突发流量与斜率保护</CardTitle>
-              <CardDescription>仅针对上游：并发满时按模型排队平滑毛刺，并按「上游 × 模型」隔离限制跨周期增速</CardDescription>
+              <CardDescription>仅针对上游：并发满时按模型排队平滑毛刺；按「上游 × 模型」隔离做斜率保护，超速时按匀速节拍自动排队</CardDescription>
             </div>
             <div className="flex items-center gap-2">
               <Label htmlFor="traffic-enabled">启用保护</Label>
@@ -304,6 +310,20 @@ export default function SettingsPage() {
             hint="上周期请求低于此值时不限流，防冷启动误杀"
             value={form["traffic.slopeMinBaseline"]}
             onChange={(v) => set("traffic.slopeMinBaseline", v)}
+          />
+          <Field
+            id="t-slope-wait"
+            label="斜率排队最大等待（毫秒）"
+            hint="触发斜率时匀速排队等待，0 关闭排队直接返回 429"
+            value={form["traffic.slopeQueueWaitMs"]}
+            onChange={(v) => set("traffic.slopeQueueWaitMs", v)}
+          />
+          <Field
+            id="t-slope-qsize"
+            label="斜率排队队列上限"
+            hint="按模型限制斜率队列长度，超出返回 429 防内存堆积"
+            value={form["traffic.slopeQueueMaxSize"]}
+            onChange={(v) => set("traffic.slopeQueueMaxSize", v)}
           />
         </CardContent>
       </Card>

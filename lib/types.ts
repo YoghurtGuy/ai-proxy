@@ -31,6 +31,10 @@ export interface TrafficSettings {
   slopeMaxGrowthRatio: number;
   /** 斜率保护：上一窗口最小基线请求数（低于此值不做斜率限制） */
   slopeMinBaseline: number;
+  /** 触发斜率保护时的排队最大等待毫秒数，0 表示不排队直接返回 429 */
+  slopeQueueWaitMs: number;
+  /** 斜率排队队列上限（超出直接返回 429，防止大请求体堆积内存） */
+  slopeQueueMaxSize: number;
 }
 
 export interface TraceSettings {
@@ -212,6 +216,8 @@ export const DEFAULT_SETTINGS: Settings = {
     slopeWindowSec: 60,
     slopeMaxGrowthRatio: 0.5,
     slopeMinBaseline: 20,
+    slopeQueueWaitMs: 65_000,
+    slopeQueueMaxSize: 100,
   },
   trace: {
     enabled: true,
@@ -406,6 +412,12 @@ export function normalizeSettings(raw: unknown): Settings {
       ),
       slopeMinBaseline: Math.round(
         asNumber(t.slopeMinBaseline, "settings.traffic.slopeMinBaseline", d.traffic.slopeMinBaseline, 1, 1_000_000),
+      ),
+      slopeQueueWaitMs: Math.round(
+        asNumber(t.slopeQueueWaitMs, "settings.traffic.slopeQueueWaitMs", d.traffic.slopeQueueWaitMs, 0, 300_000),
+      ),
+      slopeQueueMaxSize: Math.round(
+        asNumber(t.slopeQueueMaxSize, "settings.traffic.slopeQueueMaxSize", d.traffic.slopeQueueMaxSize, 0, 10_000),
       ),
     },
     trace: {

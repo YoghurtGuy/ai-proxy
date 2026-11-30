@@ -16,11 +16,13 @@ import {
   keyAcquire,
   keyRelease,
   markCooldown,
+  peekSlopeLimit,
   releaseUpstream,
   resetSlopeState,
   selectAndAcquire,
   slopeScope,
   upState,
+  waitForSlopeSlot,
   waitForUpstreamSlot,
 } from "../lib/scheduler";
 import {
@@ -505,6 +507,8 @@ check("normalizeSettings 自动补全 traffic 默认值", () => {
   assert.equal(cfg.settings.traffic.burstQueueWaitMs, 3000);
   assert.equal(cfg.settings.traffic.slopeWindowSec, 60);
   assert.equal(cfg.settings.traffic.slopeMaxGrowthRatio, 0.5);
+  assert.equal(cfg.settings.traffic.slopeQueueWaitMs, 65_000);
+  assert.equal(cfg.settings.traffic.slopeQueueMaxSize, 100);
 });
 
 check("斜率保护：基线充足时限制超额增速，空窗后重置", () => {
@@ -516,6 +520,8 @@ check("斜率保护：基线充足时限制超额增速，空窗后重置", () =
     slopeWindowSec: 60,
     slopeMaxGrowthRatio: 0.5,
     slopeMinBaseline: 10,
+    slopeQueueWaitMs: 0,
+    slopeQueueMaxSize: 0,
   };
   const baseTs = 1_700_000_040_000; // 对齐到某 60s 窗口内
   const w0 = Math.floor(baseTs / 60_000) * 60_000;
@@ -550,6 +556,8 @@ await checkAsync("突发排队：上游释放槽位后按模型精准唤醒，�
     slopeWindowSec: 60,
     slopeMaxGrowthRatio: 0.5,
     slopeMinBaseline: 20,
+    slopeQueueWaitMs: 0,
+    slopeQueueMaxSize: 0,
   };
   const cfg = mkConfig([
     up("q_up_a", { concurrency: 1, models: ["model-a"] }),
@@ -584,6 +592,8 @@ check("斜率保护按「上游 × 模型」隔离，超限后自动切到备用
     slopeWindowSec: 60,
     slopeMaxGrowthRatio: 0.5,
     slopeMinBaseline: 10,
+    slopeQueueWaitMs: 0,
+    slopeQueueMaxSize: 0,
   };
   const cfg = mkConfig([up("sl_a", { priority: 1 }), up("sl_b", { priority: 50 })], {
     traffic,
@@ -1036,6 +1046,196 @@ check("keyAcquire 在 rpm=0 时不堆积 hits，在 rpm>0 时记录时间窗", (
   assert.equal(keyAcquire(withRpmKey), true);
   keyRelease(withRpmKey.id);
   assert.equal(gRuntime.__aiProxyRuntime?.keys.get("k_with_rpm")?.hits.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 13. 斜率保护 GCRA 匀速节拍与自动排队
+// ---------------------------------------------------------------------------
+
+check("GCRA 匀速节拍：首段突发放行、后续节拍限速、跨窗打满不产生整点尖刺", () => {
+  resetSlopeState();
+  const traffic = {
+    enabled: true,
+    burstQueueWaitMs: 0,
+    burstQueueMaxSize: 0,
+    slopeWindowSec: 10,
+    slopeMaxGrowthRatio: 0,
+    slopeMinBaseline: 10,
+    slopeQueueWaitMs: 15_000,
+    slopeQueueMaxSize: 50,
+  };
+  const scope = "test-gcra";
+  const w0 = 1_700_000_000_000;
+  // 第 0 窗口建立基线 10；第 1 窗口 maxAllowed=10，interval=1000ms，burstCount=ceil(10*0.2)=2
+  for (let i = 0; i < 10; i++) {
+    assert.equal(checkSlopeLimit(scope, traffic, w0 + i).allowed, true);
+  }
+
+  const w1 = w0 + 10_000;
+  assert.equal(checkSlopeLimit(scope, traffic, w1).allowed, true);
+  assert.equal(checkSlopeLimit(scope, traffic, w1).allowed, true);
+  const third = peekSlopeLimit(scope, traffic, w1);
+  assert.equal(third.allowed, false);
+  if (!third.allowed) {
+    assert.equal(third.reason, "pacing");
+    assert.equal(third.retryAfterMs, 1000);
+  }
+
+  // 每隔 1000ms 放行一次，直到打满 10 次触发窗口硬上限
+  for (let k = 2; k < 10; k++) {
+    assert.equal(checkSlopeLimit(scope, traffic, w1 + (k - 1) * 1000).allowed, true);
+  }
+  const capped = peekSlopeLimit(scope, traffic, w1 + 9500);
+  assert.equal(capped.allowed, false);
+  if (!capped.allowed) {
+    assert.equal(capped.reason, "window");
+    assert.equal(capped.retryAfterMs, 500);
+  }
+
+  // 跨入第 2 窗口（由于上一窗口打满，跨窗整点仅放行 1 次，第 2 次立刻进入节拍等待，避免尖刺）
+  const w2 = w1 + 10_000;
+  assert.equal(checkSlopeLimit(scope, traffic, w2).allowed, true);
+  const w2Second = peekSlopeLimit(scope, traffic, w2);
+  assert.equal(w2Second.allowed, false);
+  if (!w2Second.allowed) {
+    assert.equal(w2Second.reason, "pacing");
+    assert.equal(w2Second.retryAfterMs, 1000);
+  }
+});
+
+check("开启斜率排队时各上游仍独立计算斜率，超限自动切往空闲上游", () => {
+  resetSlopeState();
+  const traffic = {
+    enabled: true,
+    burstQueueWaitMs: 0,
+    burstQueueMaxSize: 0,
+    slopeWindowSec: 60,
+    slopeMaxGrowthRatio: 0.5,
+    slopeMinBaseline: 10,
+    slopeQueueWaitMs: 10_000,
+    slopeQueueMaxSize: 50,
+  };
+  const cfg = mkConfig([up("pacing_a", { priority: 1 }), up("pacing_b", { priority: 50 })], {
+    traffic,
+    weights: { topK: 1 },
+  });
+  const w0 = Math.floor(Date.now() / 60_000) * 60_000 - 60_000;
+  const w1 = w0 + 60_000;
+  for (let i = 0; i < 10; i++) {
+    assert.equal(checkSlopeLimit(slopeScope("pacing_a", "m-indep"), traffic, w0 + i).allowed, true);
+  }
+  // 打穿 pacing_a 的 20% 初始突发（ceil(15*0.2)=3）
+  for (let i = 0; i < 3; i++) {
+    assert.equal(checkSlopeLimit(slopeScope("pacing_a", "m-indep"), traffic, w1).allowed, true);
+  }
+  const picked = selectAndAcquire(cfg, "m-indep", "", new Set(), w1);
+  assert.equal(picked.up?.id, "pacing_b");
+  if (picked.up) releaseUpstream(picked.up.id);
+});
+
+await checkAsync("waitForSlopeSlot 支持队列上限与客户端取消立即退出", async () => {
+  resetSlopeState();
+  const traffic = {
+    enabled: true,
+    burstQueueWaitMs: 0,
+    burstQueueMaxSize: 0,
+    slopeWindowSec: 60,
+    slopeMaxGrowthRatio: 0.5,
+    slopeMinBaseline: 10,
+    slopeQueueWaitMs: 2000,
+    slopeQueueMaxSize: 1,
+  };
+  const ac = new AbortController();
+  const q1 = waitForSlopeSlot("m-abort", 1000, traffic, ac.signal);
+  const q2 = waitForSlopeSlot("m-abort", 1000, traffic); // 超出 maxSize=1 立刻拒绝
+  assert.equal(await q2, false);
+
+  ac.abort();
+  assert.equal(await q1, false);
+  resetSlopeState();
+});
+
+await checkAsync("handleProxy 触发斜率时自动匀速排队放行，不直接返回 429", async () => {
+  resetSlopeState();
+  // 对齐到 2s 窗口前段，留足余量避免跨窗抖动
+  const offset = Date.now() % 2000;
+  if (offset > 400) {
+    await new Promise((r) => setTimeout(r, 2050 - offset));
+  }
+
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+  const prevFetch = globalThis.fetch;
+
+  const testCfg = normalizeConfig({
+    settings: {
+      maxAttempts: 2,
+      trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+      traffic: {
+        enabled: true,
+        burstQueueWaitMs: 1000,
+        burstQueueMaxSize: 20,
+        slopeWindowSec: 2,
+        slopeMaxGrowthRatio: 0.5,
+        slopeMinBaseline: 4,
+        slopeQueueWaitMs: 5000,
+        slopeQueueMaxSize: 10,
+      },
+    },
+    upstreams: [up("slope_q_up", { concurrency: 20 })],
+    keys: [{ id: "k_sq", name: "slope-q-test", key: "sk-slope-q", enabled: true }],
+  });
+  storeObj.config = testCfg;
+
+  try {
+    const now = Date.now();
+    const w0 = Math.floor(now / 2000) * 2000 - 2000;
+    const scope = slopeScope("slope_q_up", "doubao-seed-2.1-lite");
+    for (let i = 0; i < 4; i++) {
+      assert.equal(checkSlopeLimit(scope, testCfg.settings.traffic, w0 + i).allowed, true);
+    }
+
+    const hitTimes: number[] = [];
+    globalThis.fetch = (async () => {
+      hitTimes.push(Date.now());
+      return Response.json({
+        id: "resp_sq",
+        usage: { prompt_tokens: 5, completion_tokens: 5 },
+        choices: [{ message: { role: "assistant", content: "ok" } }],
+      });
+    }) as unknown as typeof fetch;
+
+    const mkReq = () =>
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-slope-q" },
+        body: JSON.stringify({ model: "doubao-seed-2.1-lite", messages: [{ role: "user", content: "hi" }] }),
+      });
+
+    // 同时打 5 个请求（当前窗口 maxAllowed=6, burst=2, interval≈333ms）→ 全部排队成功返回 200 且耗时被拉开
+    const responses = await Promise.all(Array.from({ length: 5 }, () => handleProxy(mkReq(), { path: "/chat/completions" })));
+    for (const r of responses) assert.equal(r.status, 200);
+    assert.equal(hitTimes.length, 5);
+    assert.ok(hitTimes[4] - hitTimes[0] >= 550, `期望被均匀节拍拉开，实际跨度 ${hitTimes[4] - hitTimes[0]}ms`);
+
+    // 队列上限=1 时超额请求仍返回 429
+    const tightCfg = normalizeConfig({
+      ...testCfg,
+      settings: {
+        ...testCfg.settings,
+        traffic: { ...testCfg.settings.traffic, slopeQueueMaxSize: 1 },
+      },
+    });
+    storeObj.config = tightCfg;
+    const tightRes = await Promise.all(Array.from({ length: 4 }, () => handleProxy(mkReq(), { path: "/chat/completions" })));
+    assert.ok(tightRes.some((r) => r.status === 429));
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+    resetSlopeState();
+  }
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，有失败" : ""}`);

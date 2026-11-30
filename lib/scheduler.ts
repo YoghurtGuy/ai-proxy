@@ -34,10 +34,20 @@ export interface SlopeState {
   bucket: number;
   count: number;
   prevCount: number;
+  /** 匀速节拍虚拟到达时间（GCRA TAT，毫秒时间戳） */
+  tat: number;
+  /** 当前/上一窗口是否打满限额（跨窗边界时取消突发配额，防止整点尖刺） */
+  saturated: boolean;
 }
 
 type Waiter = {
   resolve: (acquired: boolean) => void;
+};
+
+type SlopeQueue = {
+  waiters: Waiter[];
+  timer: ReturnType<typeof setTimeout> | null;
+  nextWakeAt: number;
 };
 
 type Runtime = {
@@ -46,6 +56,7 @@ type Runtime = {
   sticky: Map<string, { upId: string; at: number }>;
   slope: Map<string, SlopeState>;
   modelWaiters: Map<string, Waiter[]>;
+  slopeWaiters: Map<string, SlopeQueue>;
 };
 
 const g = globalThis as unknown as { __aiProxyRuntime?: Runtime };
@@ -55,10 +66,12 @@ const runtime: Runtime = (g.__aiProxyRuntime ??= {
   sticky: new Map(),
   slope: new Map(),
   modelWaiters: new Map(),
+  slopeWaiters: new Map(),
 });
 // 兼容热更新或旧全局对象：确保新增字段存在
 runtime.slope ??= new Map();
 runtime.modelWaiters ??= new Map();
+runtime.slopeWaiters ??= new Map();
 
 const STICKY_MAX_ENTRIES = 50_000;
 
@@ -210,8 +223,15 @@ export function keyInflight(keyId: string): number {
 // 上游突发流量排队与「上游 × 模型」斜率保护
 // ---------------------------------------------------------------------------
 
-function enqueueWaiter(queue: Waiter[], maxSize: number, waitMs: number, signal?: AbortSignal): Promise<boolean> {
-  if (waitMs <= 0 || maxSize <= 0 || queue.length >= maxSize || signal?.aborted) {
+function enqueueWaiter(
+  queue: Waiter[],
+  maxSize: number,
+  waitMs: number,
+  signal?: AbortSignal,
+  options?: { front?: boolean; onEmpty?: () => void },
+): Promise<boolean> {
+  const front = options?.front ?? false;
+  if (waitMs <= 0 || maxSize <= 0 || (!front && queue.length >= maxSize) || signal?.aborted) {
     return Promise.resolve(false);
   }
   return new Promise<boolean>((resolve) => {
@@ -228,6 +248,7 @@ function enqueueWaiter(queue: Waiter[], maxSize: number, waitMs: number, signal?
     const removeFromQueue = () => {
       const idx = queue.indexOf(waiter);
       if (idx !== -1) queue.splice(idx, 1);
+      if (queue.length === 0) options?.onEmpty?.();
     };
     const onAbort = () => {
       removeFromQueue();
@@ -239,7 +260,8 @@ function enqueueWaiter(queue: Waiter[], maxSize: number, waitMs: number, signal?
     }, waitMs);
 
     signal?.addEventListener("abort", onAbort, { once: true });
-    queue.push(waiter);
+    if (front) queue.unshift(waiter);
+    else queue.push(waiter);
   });
 }
 
@@ -255,37 +277,141 @@ export function waitForUpstreamSlot(
   model: string,
   traffic: TrafficSettings,
   signal?: AbortSignal,
+  maxWaitMs?: number,
 ): Promise<boolean> {
   if (!traffic.enabled) return Promise.resolve(false);
+  const waitMs = Math.min(traffic.burstQueueWaitMs, maxWaitMs ?? traffic.burstQueueWaitMs);
+  if (waitMs <= 0 || traffic.burstQueueMaxSize <= 0 || signal?.aborted) return Promise.resolve(false);
   const key = model || "_global";
   let queue = runtime.modelWaiters.get(key);
   if (!queue) {
     queue = [];
     runtime.modelWaiters.set(key, queue);
   }
-  return enqueueWaiter(queue, traffic.burstQueueMaxSize, traffic.burstQueueWaitMs, signal);
+  return enqueueWaiter(queue, traffic.burstQueueMaxSize, waitMs, signal);
+}
+
+function pumpSlopeQueue(key: string, sq: SlopeQueue): void {
+  if (sq.waiters.length === 0) {
+    runtime.slopeWaiters.delete(key);
+    return;
+  }
+  const next = sq.waiters.shift()!;
+  next.resolve(true);
+  // 若被唤醒的请求成功占槽（或转走），sq.timer 仍为空，则继续唤醒下一位检查其他上游或重装节拍定时器
+  queueMicrotask(() => {
+    if (!sq.timer && sq.waiters.length > 0) {
+      pumpSlopeQueue(key, sq);
+    } else if (!sq.timer && sq.waiters.length === 0) {
+      runtime.slopeWaiters.delete(key);
+    }
+  });
+}
+
+function armSlopeTimer(key: string, sq: SlopeQueue, delayMs: number): void {
+  const safeDelay = Math.max(1, Math.ceil(delayMs));
+  const wakeAt = Date.now() + safeDelay;
+  if (sq.timer && sq.nextWakeAt <= wakeAt) return;
+  if (sq.timer) clearTimeout(sq.timer);
+  sq.nextWakeAt = wakeAt;
+  sq.timer = setTimeout(() => {
+    sq.timer = null;
+    sq.nextWakeAt = 0;
+    pumpSlopeQueue(key, sq);
+  }, safeDelay);
+  sq.timer.unref?.();
+}
+
+/** 触发斜率保护时按模型进入 FIFO 节拍等待队列。 */
+export function waitForSlopeSlot(
+  model: string,
+  retryAfterMs: number,
+  traffic: TrafficSettings,
+  signal?: AbortSignal,
+  maxWaitMs?: number,
+  front = false,
+): Promise<boolean> {
+  if (!traffic.enabled || traffic.slopeQueueWaitMs <= 0 || traffic.slopeQueueMaxSize <= 0 || signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  const effectiveWaitMs = Math.min(traffic.slopeQueueWaitMs, maxWaitMs ?? traffic.slopeQueueWaitMs);
+  if (effectiveWaitMs <= 0) return Promise.resolve(false);
+
+  const key = model || "_global";
+  let sq = runtime.slopeWaiters.get(key);
+  if (!front && sq && sq.waiters.length >= traffic.slopeQueueMaxSize) {
+    return Promise.resolve(false);
+  }
+  if (!sq) {
+    sq = { waiters: [], timer: null, nextWakeAt: 0 };
+    runtime.slopeWaiters.set(key, sq);
+  }
+
+  const targetSq = sq;
+  const promise = enqueueWaiter(targetSq.waiters, traffic.slopeQueueMaxSize, effectiveWaitMs, signal, {
+    front,
+    onEmpty: () => {
+      if (targetSq.timer) {
+        clearTimeout(targetSq.timer);
+        targetSq.timer = null;
+        targetSq.nextWakeAt = 0;
+      }
+      runtime.slopeWaiters.delete(key);
+    },
+  });
+
+  if (targetSq.waiters.length > 0) {
+    armSlopeTimer(key, targetSq, retryAfterMs);
+  }
+  return promise;
 }
 
 export type SlopeCheckResult =
   | { allowed: true }
-  | { allowed: false; retryAfterSec: number; currentCount: number; prevCount: number; maxAllowed: number };
+  | {
+      allowed: false;
+      retryAfterMs: number;
+      retryAfterSec: number;
+      currentCount: number;
+      prevCount: number;
+      maxAllowed: number;
+      reason: "window" | "pacing";
+    };
 
 export function slopeScope(upId: string, model: string): string {
   return `upstream:${upId}:model:${model || "_global"}`;
+}
+
+function isSlopePacingEnabled(traffic: TrafficSettings): boolean {
+  return traffic.slopeQueueWaitMs > 0 && traffic.slopeQueueMaxSize > 0;
+}
+
+function slopePacingParams(maxAllowed: number, windowMs: number): { intervalMs: number; burstToleranceMs: number } {
+  const intervalMs = windowMs / Math.max(1, maxAllowed);
+  const burstCount = Math.min(maxAllowed, Math.max(1, Math.ceil(maxAllowed * 0.2)));
+  return {
+    intervalMs,
+    burstToleranceMs: (burstCount - 1) * intervalMs,
+  };
 }
 
 function syncSlopeBucket(scope: string, windowMs: number, now: number): SlopeState {
   const bucket = Math.floor(now / windowMs);
   let s = runtime.slope.get(scope);
   if (!s) {
-    s = { bucket, count: 0, prevCount: 0 };
+    s = { bucket, count: 0, prevCount: 0, tat: 0, saturated: false };
     runtime.slope.set(scope, s);
     return s;
   }
   if (bucket > s.bucket) {
-    s.prevCount = bucket === s.bucket + 1 ? s.count : 0;
+    const contiguous = bucket === s.bucket + 1;
+    s.prevCount = contiguous ? s.count : 0;
     s.count = 0;
     s.bucket = bucket;
+    if (!contiguous) {
+      s.tat = 0;
+      s.saturated = false;
+    }
   }
   return s;
 }
@@ -302,14 +428,35 @@ export function peekSlopeLimit(
   if (s.prevCount >= traffic.slopeMinBaseline) {
     const maxAllowed = Math.ceil(s.prevCount * (1 + traffic.slopeMaxGrowthRatio));
     if (s.count >= maxAllowed) {
-      const retryAfterMs = (s.bucket + 1) * windowMs - now;
+      const retryAfterMs = Math.max(1, (s.bucket + 1) * windowMs - now);
       return {
         allowed: false,
+        retryAfterMs,
         retryAfterSec: Math.max(1, Math.ceil(retryAfterMs / 1000)),
         currentCount: s.count,
         prevCount: s.prevCount,
         maxAllowed,
+        reason: "window",
       };
+    }
+    if (isSlopePacingEnabled(traffic)) {
+      const { burstToleranceMs } = slopePacingParams(maxAllowed, windowMs);
+      const windowStart = s.bucket * windowMs;
+      // 上一窗口打满时跨窗首条不保留突发额度，避免整点集中放行冲击上游
+      const effectiveTat = s.count === 0 && s.saturated ? Math.max(s.tat, windowStart + burstToleranceMs) : s.tat;
+      const allowAt = effectiveTat - burstToleranceMs;
+      if (now < allowAt) {
+        const retryAfterMs = Math.max(1, Math.ceil(allowAt - now));
+        return {
+          allowed: false,
+          retryAfterMs,
+          retryAfterSec: Math.max(1, Math.ceil(retryAfterMs / 1000)),
+          currentCount: s.count,
+          prevCount: s.prevCount,
+          maxAllowed,
+          reason: "pacing",
+        };
+      }
     }
   }
   return { allowed: true };
@@ -324,15 +471,36 @@ export function checkSlopeLimit(
   const res = peekSlopeLimit(scope, traffic, now);
   if (!res.allowed) return res;
   if (traffic.enabled && traffic.slopeWindowSec > 0) {
-    const s = syncSlopeBucket(scope, traffic.slopeWindowSec * 1000, now);
-    s.count += 1;
+    const windowMs = traffic.slopeWindowSec * 1000;
+    const s = syncSlopeBucket(scope, windowMs, now);
+    if (s.prevCount >= traffic.slopeMinBaseline) {
+      const maxAllowed = Math.ceil(s.prevCount * (1 + traffic.slopeMaxGrowthRatio));
+      if (isSlopePacingEnabled(traffic)) {
+        const { intervalMs, burstToleranceMs } = slopePacingParams(maxAllowed, windowMs);
+        const windowStart = s.bucket * windowMs;
+        const baseTat = s.count === 0 && s.saturated ? Math.max(s.tat, windowStart + burstToleranceMs) : s.tat;
+        s.tat = Math.max(baseTat, now) + intervalMs;
+      }
+      s.count += 1;
+      s.saturated = s.count >= maxAllowed;
+    } else {
+      s.count += 1;
+      s.saturated = false;
+    }
   }
   return { allowed: true };
 }
 
 export function resetSlopeState(scope?: string): void {
-  if (scope) runtime.slope.delete(scope);
-  else runtime.slope.clear();
+  if (scope) {
+    runtime.slope.delete(scope);
+    return;
+  }
+  runtime.slope.clear();
+  for (const sq of runtime.slopeWaiters.values()) {
+    if (sq.timer) clearTimeout(sq.timer);
+  }
+  runtime.slopeWaiters.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +512,7 @@ export type PickResult =
   | {
       up: null;
       reason: "no_upstream" | "no_model" | "all_cooling" | "all_busy" | "quota_exhausted" | "all_slope_limited";
+      retryAfterMs?: number;
       retryAfterSec?: number;
     };
 
@@ -396,20 +565,32 @@ export function selectAndAcquire(
     upState(u.id).models = u.models;
   }
 
-  let minSlopeRetrySec = Infinity;
+  let minSlopeRetryMs = Infinity;
+  let anyOnlyBusy = false;
   const available = forModel.filter((u) => {
     const s = upState(u.id);
-    if (s.cooldownUntil > now || quotaBlocks(u, s) || s.inflight >= u.concurrency) return false;
+    if (s.cooldownUntil > now || quotaBlocks(u, s)) return false;
     const slope = peekSlopeLimit(slopeScope(u.id, model), traffic, now);
+    if (s.inflight >= u.concurrency) {
+      if (slope.allowed) anyOnlyBusy = true;
+      else minSlopeRetryMs = Math.min(minSlopeRetryMs, slope.retryAfterMs);
+      return false;
+    }
     if (!slope.allowed) {
-      minSlopeRetrySec = Math.min(minSlopeRetrySec, slope.retryAfterSec);
+      minSlopeRetryMs = Math.min(minSlopeRetryMs, slope.retryAfterMs);
       return false;
     }
     return true;
   });
   if (available.length === 0) {
-    if (Number.isFinite(minSlopeRetrySec)) {
-      return { up: null, reason: "all_slope_limited", retryAfterSec: minSlopeRetrySec };
+    if (anyOnlyBusy) return { up: null, reason: "all_busy" };
+    if (Number.isFinite(minSlopeRetryMs)) {
+      return {
+        up: null,
+        reason: "all_slope_limited",
+        retryAfterMs: minSlopeRetryMs,
+        retryAfterSec: Math.max(1, Math.ceil(minSlopeRetryMs / 1000)),
+      };
     }
     const anyCooling = forModel.some((u) => upState(u.id).cooldownUntil > now);
     const anyQuota = forModel.some((u) => quotaBlocks(u, upState(u.id)));

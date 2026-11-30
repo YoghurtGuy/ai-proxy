@@ -16,6 +16,8 @@ services:
     environment:
       # 显式提高 V8 老生代上限（Node 默认只给容器内存的 50%，带图高并发下容易 OOM），留 ~1G 给原生内存与 Buffer
       NODE_OPTIONS: "--max-old-space-size=3072"
+      # 拉长 HTTP Keep-Alive 空闲保活（Node 默认仅 5s 易导致 OkHttp 连接池复用到已断连接；保持 < headersTimeout 60s）
+      KEEP_ALIVE_TIMEOUT: "55000"
     volumes:
       - ai-proxy-data:/data
     deploy:

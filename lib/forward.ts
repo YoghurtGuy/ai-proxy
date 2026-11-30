@@ -602,6 +602,12 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     }
 
     if (!upstreamRes) {
+      if (req.signal.aborted) {
+        releaseUpstream(up.id);
+        lastStatus = 499;
+        lastError = "客户端取消请求";
+        break;
+      }
       const fails = markFailure(up.id, 0);
       markCooldown(up.id, backoffMs(fails, settings), "network");
       releaseUpstream(up.id);

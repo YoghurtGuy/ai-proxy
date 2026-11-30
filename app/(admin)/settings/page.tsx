@@ -293,14 +293,14 @@ export default function SettingsPage() {
           <Field
             id="t-window"
             label="斜率统计窗口（秒）"
-            hint="0 关闭斜率保护，推荐 60～180 秒"
+            hint="0 关闭斜率保护，推荐 30～60 秒"
             value={form["traffic.slopeWindowSec"]}
             onChange={(v) => set("traffic.slopeWindowSec", v)}
           />
           <Field
             id="t-ratio"
             label="允许周期增长比例"
-            hint="如 0.5 表示最多比上周期多 50%"
+            hint="如 0.6 表示最多比上周期多 60%"
             value={form["traffic.slopeMaxGrowthRatio"]}
             onChange={(v) => set("traffic.slopeMaxGrowthRatio", v)}
           />

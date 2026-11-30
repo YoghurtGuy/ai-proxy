@@ -517,9 +517,10 @@ check("normalizeSettings 自动补全 traffic 默认值", () => {
   const cfg = normalizeConfig({});
   assert.equal(cfg.settings.traffic.enabled, true);
   assert.equal(cfg.settings.traffic.burstQueueWaitMs, 3000);
-  assert.equal(cfg.settings.traffic.slopeWindowSec, 60);
-  assert.equal(cfg.settings.traffic.slopeMaxGrowthRatio, 0.5);
-  assert.equal(cfg.settings.traffic.slopeQueueWaitMs, 65_000);
+  assert.equal(cfg.settings.traffic.slopeWindowSec, 30);
+  assert.equal(cfg.settings.traffic.slopeMaxGrowthRatio, 0.6);
+  assert.equal(cfg.settings.traffic.slopeMinBaseline, 150);
+  assert.equal(cfg.settings.traffic.slopeQueueWaitMs, 12_000);
   assert.equal(cfg.settings.traffic.slopeQueueMaxSize, 100);
 });
 
@@ -1366,6 +1367,88 @@ await checkAsync("handleProxy 套餐 429 后经 modelMap 切到按量付费，�
     assert.equal(noModelRes.status, 502);
     const noModelJson = (await noModelRes.json()) as { error?: { message?: string } };
     assert.match(noModelJson.error?.message ?? "", /没有上游提供该模型/);
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+  }
+});
+
+await checkAsync("客户端取消请求不计入上游失败，也不触发上游冷却", async () => {
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+  const prevFetch = globalThis.fetch;
+
+  const upId = "abort_safe_up";
+  const testCfg = normalizeConfig({
+    settings: {
+      maxAttempts: 3,
+      trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+      traffic: { enabled: false },
+    },
+    upstreams: [up(upId, { flexEnabled: false, concurrency: 20 })],
+    keys: [{ id: "k_abort", name: "abort-test", key: "sk-abort-test", enabled: true }],
+  });
+  storeObj.config = testCfg;
+
+  try {
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.signal?.aborted) {
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      }
+      return new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        if (init?.signal) {
+          init.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        setTimeout(() => {
+          init?.signal?.removeEventListener("abort", onAbort);
+          resolve(
+            Response.json({
+              id: "resp_ok",
+              usage: { prompt_tokens: 5, completion_tokens: 5 },
+              choices: [{ message: { role: "assistant", content: "ok" } }],
+            }),
+          );
+        }, 30);
+      });
+    }) as unknown as typeof fetch;
+
+    const controllers = Array.from({ length: 10 }, () => new AbortController());
+    const abortedPromises = controllers.map((ac) =>
+      handleProxy(
+        new Request("http://localhost/v1/chat/completions", {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer sk-abort-test" },
+          body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+          signal: ac.signal,
+        }),
+        { path: "/chat/completions" },
+      ),
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    for (const ac of controllers) ac.abort();
+    const abortedRes = await Promise.all(abortedPromises);
+    for (const r of abortedRes) assert.equal(r.status, 502);
+
+    const st = upState(upId);
+    assert.equal(st.failTotal, 0);
+    assert.equal(st.consecutiveFails, 0);
+    assert.equal(st.cooldownUntil, 0);
+    assert.equal(st.inflight, 0);
+
+    // 紧接着发起正常请求，仍能立刻命中同一上游返回 200
+    const okRes = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-abort-test" },
+        body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("x-ai-proxy-upstream"), upId);
   } finally {
     globalThis.fetch = prevFetch;
     storeObj.config = prevConfig;

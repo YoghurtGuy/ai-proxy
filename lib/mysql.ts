@@ -3,6 +3,7 @@ import { promisify } from "node:util";
 import { gunzipSync, gzip } from "node:zlib";
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import type { Bucket, Config, RequestLogLine } from "./types";
+import type { LogQueryOptions, LogSortField } from "./log-query";
 
 const gzipAsync = promisify(gzip);
 
@@ -472,12 +473,26 @@ function rowToLog(r: LogRow): RequestLogLine {
   };
 }
 
-export async function queryMysqlLogs(
-  limit = 200,
-  filter?: { keyId?: string; upId?: string; model?: string; status?: string },
-): Promise<RequestLogLine[]> {
+const MYSQL_SORT_COLUMN: Record<Exclude<LogSortField, "cost">, string> = {
+  ts: "ts",
+  model: "model",
+  status: "status",
+  pt: "pt",
+  ct: "ct",
+  ttftMs: "ttft_ms",
+  ms: "ms",
+  retries: "retries",
+};
+
+export async function queryMysqlLogs(options: LogQueryOptions = {}): Promise<RequestLogLine[]> {
   const ok = await initMysql();
   if (!ok || !state.pool) return [];
+
+  const limit = Math.max(1, options.limit ?? 200);
+  const offset = Math.max(0, options.offset ?? 0);
+  const filter = options.filter;
+  const sortBy = options.sortBy ?? "ts";
+  const sortDir = options.sortDir === "asc" ? "ASC" : "DESC";
 
   const where: string[] = [];
   const params: unknown[] = [];
@@ -491,21 +506,80 @@ export async function queryMysqlLogs(
     params.push(filter.upId);
   }
   if (filter?.model) {
-    where.push("model = ?");
-    params.push(filter.model);
+    const m = filter.model.trim().toLowerCase();
+    if (m) {
+      where.push("LOCATE(?, LOWER(model)) > 0");
+      params.push(m);
+    }
   }
-  if (filter?.status === "error") {
-    where.push("(status >= 400 OR err IS NOT NULL)");
-  } else if (filter?.status === "ok") {
-    where.push("(status < 400 AND err IS NULL)");
+  if (filter?.q) {
+    const q = filter.q.trim().toLowerCase();
+    if (q) {
+      where.push(
+        "(LOCATE(?, LOWER(COALESCE(err, ''))) > 0 OR LOCATE(?, LOWER(model)) > 0 OR LOCATE(?, LOWER(id)) > 0)",
+      );
+      params.push(q, q, q);
+    }
   }
+  if (filter?.status) {
+    if (filter.status === "error") {
+      where.push("(status >= 400 OR err IS NOT NULL)");
+    } else if (filter.status === "ok") {
+      where.push("(status < 400 AND err IS NULL)");
+    } else if (filter.status === "429") {
+      where.push("status = 429");
+    } else if (filter.status === "4xx") {
+      where.push("(status >= 400 AND status < 500)");
+    } else if (filter.status === "5xx") {
+      where.push("status >= 500");
+    } else if (/^\d{3}$/.test(filter.status)) {
+      where.push("status = ?");
+      params.push(Number(filter.status));
+    }
+  }
+  if (filter?.stream === "true") {
+    where.push("stream = 1");
+  } else if (filter?.stream === "false") {
+    where.push("stream = 0");
+  }
+  if (filter?.retried === "yes") {
+    where.push("retries > 0");
+  } else if (filter?.retried === "no") {
+    where.push("retries = 0");
+  }
+  if (filter?.hasBody === "true") {
+    where.push("has_body = 1");
+  } else if (filter?.hasBody === "false") {
+    where.push("has_body = 0");
+  }
+  if (filter?.minMs !== undefined && Number.isFinite(filter.minMs) && filter.minMs > 0) {
+    where.push("ms >= ?");
+    params.push(Math.floor(filter.minMs));
+  }
+  if (filter?.from !== undefined && Number.isFinite(filter.from)) {
+    where.push("ts >= ?");
+    params.push(Math.floor(filter.from));
+  }
+  if (filter?.to !== undefined && Number.isFinite(filter.to)) {
+    where.push("ts <= ?");
+    params.push(Math.floor(filter.to));
+  }
+
+  const col = sortBy === "cost" ? "ts" : MYSQL_SORT_COLUMN[sortBy];
+  const dir = sortBy === "cost" ? "DESC" : sortDir;
+  const orderBy =
+    sortBy === "status"
+      ? `status ${dir}, (err IS NOT NULL) ${dir}, ts DESC, id DESC`
+      : col === "ts"
+        ? `ts ${dir}, id ${dir}`
+        : `${col} ${dir}, ts DESC, id DESC`;
 
   const sql = `SELECT id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body
     FROM request_logs
     ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
-    ORDER BY ts DESC
-    LIMIT ?`;
-  params.push(limit);
+    ORDER BY ${orderBy}
+    LIMIT ? OFFSET ?`;
+  params.push(limit, offset);
 
   const [rows] = await state.pool.query<LogRow[]>(sql, params);
   return rows.map(rowToLog);

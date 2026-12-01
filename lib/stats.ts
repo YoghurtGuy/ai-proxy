@@ -11,6 +11,7 @@ import {
   type TraceBodyInput,
 } from "./mysql";
 import { LOG_DIR, USAGE_PATH, enqueue, writeJsonAtomic } from "./store";
+import { compareLogRows, matchesLogFilter, type LogQueryOptions } from "./log-query";
 import { emptyBucket, type Bucket, type RequestLogLine, type UsageFile } from "./types";
 
 /**
@@ -312,55 +313,88 @@ export function dayKeys(): string[] {
 // 明细日志读取与清理
 // ---------------------------------------------------------------------------
 
-const MAX_READ_BYTES = 4 * 1024 * 1024;
+const MAX_READ_BYTES = 16 * 1024 * 1024;
+const MAX_SCAN_MATCHES = 10_000;
 
-/** 从最近几天的明细里取最新的若干条。 */
-export async function readLogs(
-  limit = 200,
-  filter?: { keyId?: string; upId?: string; model?: string; status?: string },
-): Promise<RequestLogLine[]> {
-  const out: RequestLogLine[] = [];
-  let day = new Date();
-  for (let i = 0; i < 3 && out.length < limit; i++) {
-    const file = path.join(LOG_DIR, `${localDateKey(day)}.jsonl`);
-    day = new Date(day.getTime() - 86_400_000);
+async function readJsonlLines(file: string): Promise<string[]> {
+  try {
+    const stat = await fs.stat(file);
+    const start = Math.max(0, stat.size - MAX_READ_BYTES);
+    const fh = await fs.open(file, "r");
     let text: string;
     try {
-      const stat = await fs.stat(file);
-      const start = Math.max(0, stat.size - MAX_READ_BYTES);
-      const fh = await fs.open(file, "r");
-      try {
-        const buf = Buffer.alloc(stat.size - start);
-        await fh.read(buf, 0, buf.length, start);
-        text = buf.toString("utf8");
-      } finally {
-        await fh.close();
-      }
-    } catch {
-      continue;
+      const buf = Buffer.alloc(stat.size - start);
+      await fh.read(buf, 0, buf.length, start);
+      text = buf.toString("utf8");
+    } finally {
+      await fh.close();
     }
     const lines = text.split("\n");
-    // 从后往前，跳过可能被截断的首行
+    // 如果从文件中间截断读取，首行可能不完整，跳过它
+    if (start > 0 && lines.length > 0) lines.shift();
+    return lines;
+  } catch {
+    return [];
+  }
+}
+
+/** 按条件从本地按天 JSONL 明细里查询、排序与分页。 */
+export async function readLogs(options: LogQueryOptions = {}, logDir = LOG_DIR): Promise<RequestLogLine[]> {
+  const limit = Math.max(1, options.limit ?? 200);
+  const offset = Math.max(0, options.offset ?? 0);
+  const filter = options.filter;
+  const sortBy = options.sortBy ?? "ts";
+  const sortDir = options.sortDir ?? "desc";
+
+  let names: string[];
+  try {
+    names = await fs.readdir(logDir);
+  } catch {
+    return [];
+  }
+
+  let files = names
+    .filter((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name))
+    .map((name) => ({ name, date: name.slice(0, 10) }))
+    .sort((a, b) => b.date.localeCompare(a.date));
+
+  const fromDateKey =
+    filter?.from !== undefined && Number.isFinite(filter.from)
+      ? localDateKey(new Date(filter.from - 86_400_000))
+      : null;
+  const toDateKey =
+    filter?.to !== undefined && Number.isFinite(filter.to)
+      ? localDateKey(new Date(filter.to + 86_400_000))
+      : null;
+
+  if (fromDateKey) files = files.filter((f) => f.date >= fromDateKey);
+  if (toDateKey) files = files.filter((f) => f.date <= toDateKey);
+  if (!fromDateKey && !toDateKey) files = files.slice(0, 30);
+
+  const isDefaultDesc = sortBy === "ts" && sortDir === "desc";
+  const targetStop = isDefaultDesc ? offset + limit : MAX_SCAN_MATCHES;
+  const matched: RequestLogLine[] = [];
+
+  for (const f of files) {
+    if (matched.length >= targetStop) break;
+    const lines = await readJsonlLines(path.join(logDir, f.name));
     for (let i = lines.length - 1; i >= 0; i--) {
       const raw = lines[i].trim();
       if (!raw) continue;
-      if (i === 0 && text.length >= MAX_READ_BYTES) break;
       let parsed: RequestLogLine;
       try {
         parsed = JSON.parse(raw) as RequestLogLine;
       } catch {
         continue;
       }
-      if (filter?.keyId && parsed.keyId !== filter.keyId) continue;
-      if (filter?.upId && parsed.upId !== filter.upId) continue;
-      if (filter?.model && parsed.model !== filter.model) continue;
-      if (filter?.status === "error" && !(parsed.status >= 400 || parsed.err)) continue;
-      if (filter?.status === "ok" && (parsed.status >= 400 || parsed.err)) continue;
-      out.push(parsed);
-      if (out.length >= limit) break;
+      if (!matchesLogFilter(parsed, filter)) continue;
+      matched.push(parsed);
+      if (matched.length >= targetStop) break;
     }
   }
-  return out;
+
+  matched.sort((a, b) => compareLogRows(a, b, sortBy === "cost" ? "ts" : sortBy, sortBy === "cost" ? "desc" : sortDir));
+  return matched.slice(offset, offset + limit);
 }
 
 /** 删掉超过保留期的明细文件。启动时和每日跑一次。 */

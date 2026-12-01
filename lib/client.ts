@@ -59,7 +59,11 @@ interface ResourceState<T> {
  * loading 由「当前 path 是否已有结果」推导，而不是在 effect 里 setState：
  * 这样既避开 cascading render，也让自动刷新不会整块闪一下。
  */
-export function useResource<T>(path: string | null, deps: unknown[] = []) {
+export function useResource<T>(
+  path: string | null,
+  deps: unknown[] = [],
+  options?: { keepPrevious?: boolean },
+) {
   const [state, setState] = useState<ResourceState<T> | null>(null);
   const [tick, setTick] = useState(0);
 
@@ -82,8 +86,9 @@ export function useResource<T>(path: string | null, deps: unknown[] = []) {
   }, [path, tick, ...deps]);
 
   const fresh = state?.path === path ? state : null;
+  const keepPrevious = Boolean(options?.keepPrevious);
   return {
-    data: fresh?.data ?? null,
+    data: fresh?.data ?? (keepPrevious ? state?.data ?? null : null),
     error: fresh?.error ?? null,
     loading: Boolean(path) && !fresh,
     reload,

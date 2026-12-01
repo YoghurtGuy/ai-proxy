@@ -8,7 +8,12 @@
  * 3. SSE 分块里的 usage 提取
  */
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { lineScanner, prepareTraceBody } from "../lib/stream";
+import { compareLogRows, matchesLogFilter } from "../lib/log-query";
+import { readLogs } from "../lib/stats";
 import { generateLogId } from "../lib/mysql";
 import {
   handleProxy,
@@ -1452,6 +1457,111 @@ await checkAsync("客户端取消请求不计入上游失败，也不触发上�
   } finally {
     globalThis.fetch = prevFetch;
     storeObj.config = prevConfig;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 15. 请求日志筛选、排序与跨天 JSONL 查询
+// ---------------------------------------------------------------------------
+
+check("matchesLogFilter 覆盖时间段、状态分类、模糊模型、关键词、流式、重试、正文与耗时", () => {
+  const base = {
+    id: "log_abc123",
+    ts: 1_796_010_000_000,
+    keyId: "k1",
+    upId: "u1",
+    model: "doubao-seed-2-1-lite-260915",
+    status: 429,
+    stream: true,
+    pt: 120,
+    ct: 0,
+    ttftMs: 800,
+    ms: 3500,
+    retries: 2,
+    err: "Rate limit exceeded on upstream",
+    hasBody: true,
+  };
+
+  assert.equal(matchesLogFilter(base, { from: base.ts, to: base.ts }), true);
+  assert.equal(matchesLogFilter(base, { from: base.ts + 1 }), false);
+  assert.equal(matchesLogFilter(base, { to: base.ts - 1 }), false);
+
+  assert.equal(matchesLogFilter(base, { status: "error" }), true);
+  assert.equal(matchesLogFilter(base, { status: "429" }), true);
+  assert.equal(matchesLogFilter(base, { status: "4xx" }), true);
+  assert.equal(matchesLogFilter(base, { status: "5xx" }), false);
+  assert.equal(matchesLogFilter(base, { status: "ok" }), false);
+
+  assert.equal(matchesLogFilter(base, { model: "SEED-2-1" }), true);
+  assert.equal(matchesLogFilter(base, { model: "gpt-4" }), false);
+
+  assert.equal(matchesLogFilter(base, { q: "rate limit" }), true);
+  assert.equal(matchesLogFilter(base, { q: "abc123" }), true);
+  assert.equal(matchesLogFilter(base, { q: "not-found" }), false);
+
+  assert.equal(matchesLogFilter(base, { stream: "true", retried: "yes", hasBody: "true", minMs: 3000 }), true);
+  assert.equal(matchesLogFilter(base, { stream: "false" }), false);
+  assert.equal(matchesLogFilter(base, { retried: "no" }), false);
+  assert.equal(matchesLogFilter(base, { hasBody: "false" }), false);
+  assert.equal(matchesLogFilter(base, { minMs: 4000 }), false);
+});
+
+check("compareLogRows 按字段排序且 cost 为 null 时始终排在末尾", () => {
+  const rows = [
+    { id: "1", ts: 100, keyId: "k", upId: "u", model: "b-model", status: 200, stream: false, pt: 10, ct: 5, ttftMs: 100, ms: 300, retries: 0, err: null, cost: 0.01 },
+    { id: "2", ts: 200, keyId: "k", upId: "u", model: "a-model", status: 502, stream: true, pt: 50, ct: 20, ttftMs: 500, ms: 1200, retries: 2, err: "bad", cost: null },
+    { id: "3", ts: 300, keyId: "k", upId: "u", model: "c-model", status: 200, stream: false, pt: 30, ct: 40, ttftMs: 200, ms: 800, retries: 1, err: null, cost: 0.05 },
+  ];
+
+  const byMsDesc = [...rows].sort((a, b) => compareLogRows(a, b, "ms", "desc"));
+  assert.deepEqual(byMsDesc.map((r) => r.id), ["2", "3", "1"]);
+
+  const byModelAsc = [...rows].sort((a, b) => compareLogRows(a, b, "model", "asc"));
+  assert.deepEqual(byModelAsc.map((r) => r.id), ["2", "1", "3"]);
+
+  const byCostAsc = [...rows].sort((a, b) => compareLogRows(a, b, "cost", "asc"));
+  assert.deepEqual(byCostAsc.map((r) => r.id), ["1", "3", "2"]);
+
+  const byCostDesc = [...rows].sort((a, b) => compareLogRows(a, b, "cost", "desc"));
+  assert.deepEqual(byCostDesc.map((r) => r.id), ["3", "1", "2"]);
+});
+
+await checkAsync("readLogs 支持跨天时间段筛选、按列排序与分页", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ai-proxy-logs-"));
+  try {
+    const day1 = new Date(2026, 10, 28, 10, 0, 0).getTime();
+    const day2 = new Date(2026, 10, 29, 14, 30, 0).getTime();
+    const day3 = new Date(2026, 10, 30, 18, 0, 0).getTime();
+
+    await fs.writeFile(
+      path.join(tmpDir, "2026-11-28.jsonl"),
+      JSON.stringify({ id: "l1", ts: day1, keyId: "k1", upId: "u1", model: "glm-5.3", status: 200, stream: false, pt: 100, ct: 20, ttftMs: 120, ms: 900, retries: 0, err: null }) + "\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "2026-11-29.jsonl"),
+      [
+        JSON.stringify({ id: "l2", ts: day2, keyId: "k1", upId: "u1", model: "doubao-seed-2.1", status: 429, stream: true, pt: 200, ct: 0, ttftMs: 50, ms: 400, retries: 1, err: "429 too fast" }),
+        JSON.stringify({ id: "l3", ts: day2 + 60_000, keyId: "k2", upId: "u2", model: "doubao-seed-2.1", status: 200, stream: true, pt: 500, ct: 300, ttftMs: 300, ms: 2500, retries: 0, err: null }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "2026-11-30.jsonl"),
+      JSON.stringify({ id: "l4", ts: day3, keyId: "k1", upId: "u1", model: "glm-5.3", status: 502, stream: false, pt: 50, ct: 0, ttftMs: 0, ms: 1500, retries: 2, err: "bad gateway" }) + "\n",
+      "utf8",
+    );
+
+    const rangeRes = await readLogs({ filter: { from: day1, to: day2 + 60_000 }, sortBy: "ms", sortDir: "desc" }, tmpDir);
+    assert.deepEqual(rangeRes.map((r) => r.id), ["l3", "l1", "l2"]);
+
+    const page2 = await readLogs({ limit: 1, offset: 1, sortBy: "pt", sortDir: "desc" }, tmpDir);
+    assert.deepEqual(page2.map((r) => r.id), ["l2"]);
+
+    const errors = await readLogs({ filter: { status: "error", retried: "yes" } }, tmpDir);
+    assert.deepEqual(errors.map((r) => r.id), ["l4", "l2"]);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 

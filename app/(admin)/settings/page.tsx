@@ -241,11 +241,17 @@ export default function SettingsPage() {
         <CardHeader>
           <CardTitle>调度权重</CardTitle>
           <CardDescription>
-            总分 = 优先级×w1 + 负载×w2 + 额度余量×w3 + 健康度×w4，然后在前 topK 名里加权随机
+            先按上游优先级严格分层（只在最高可用优先级档位内调度，全部不可用才降级兜底）；同档位内按 负载×w1 + 额度余量×w2 + 健康度×w3 评分，在前 topK 名里加权随机
           </CardDescription>
         </CardHeader>
         <CardContent className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <Field id="w-priority" label="优先级权重" value={form["weights.priority"]} onChange={(v) => set("weights.priority", v)} />
+          <Field
+            id="w-priority"
+            label="优先级权重"
+            hint="优先级已改为严格分层，同档位内不参与打分（字段保留兼容）"
+            value={form["weights.priority"]}
+            onChange={(v) => set("weights.priority", v)}
+          />
           <Field id="w-load" label="负载权重" value={form["weights.load"]} onChange={(v) => set("weights.load", v)} />
           <Field id="w-quota" label="额度余量权重" value={form["weights.quota"]} onChange={(v) => set("weights.quota", v)} />
           <Field

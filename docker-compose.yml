@@ -18,6 +18,8 @@ services:
       NODE_OPTIONS: "--max-old-space-size=3072"
       # 拉长 HTTP Keep-Alive 空闲保活（Node 默认仅 5s 易导致 OkHttp 连接池复用到已断连接；保持 < headersTimeout 60s）
       KEEP_ALIVE_TIMEOUT: "55000"
+      # 统一容器与 Node.js 为东八区（Alpine 未装 tzdata 时需用 POSIX 格式 CST-8），确保 Flex 时段与按日统计对齐北京时间
+      TZ: "CST-8"
     volumes:
       - ai-proxy-data:/data
     deploy:

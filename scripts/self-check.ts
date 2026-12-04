@@ -25,6 +25,7 @@ import {
 } from "../lib/forward";
 import {
   checkSlopeLimit,
+  clearCooldown,
   keyAcquire,
   keyRelease,
   markCooldown,
@@ -1562,6 +1563,73 @@ await checkAsync("readLogs 支持跨天时间段筛选、按列排序与分页",
     assert.deepEqual(errors.map((r) => r.id), ["l4", "l2"]);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 16. 严格优先级分层与粘性会话防锁死低优兜底上游
+// ---------------------------------------------------------------------------
+
+check("严格优先级分层：高优档位可用时不抽中低优兜底，全部不可用才降级", () => {
+  const cfg = mkConfig(
+    [
+      up("tier_plan_a", {
+        priority: 50,
+        quota: { provider: "volcengine-afp", accessKey: "a", secretKey: "b", minRemainingPct: 5 },
+      }),
+      up("tier_plan_b", {
+        priority: 50,
+        quota: { provider: "volcengine-afp", accessKey: "a", secretKey: "b", minRemainingPct: 5 },
+      }),
+      up("tier_payg", { priority: 100, quota: null }),
+    ],
+    {
+      weights: { priority: 1, load: 0.1, quota: 1.5, errorRate: 0.8, topK: 3 },
+      traffic: { enabled: false },
+    },
+  );
+  upState("tier_plan_a").quota = { remainingPct: 60, windows: {}, fetchedAt: Date.now() };
+  upState("tier_plan_b").quota = { remainingPct: 70, windows: {}, fetchedAt: Date.now() };
+
+  let paygHits = 0;
+  for (let i = 0; i < 100; i++) {
+    const picked = selectAndAcquire(cfg, "m", "");
+    assert.ok(picked.up);
+    if (picked.up!.id === "tier_payg") paygHits += 1;
+    releaseUpstream(picked.up!.id);
+  }
+  assert.equal(paygHits, 0);
+
+  // 两个高优套餐全部进入冷却后，立刻降级到 tier_payg
+  markCooldown("tier_plan_a", 60_000, "429");
+  markCooldown("tier_plan_b", 60_000, "429");
+  const fallback = selectAndAcquire(cfg, "m", "");
+  assert.equal(fallback.up?.id, "tier_payg");
+  if (fallback.up) releaseUpstream(fallback.up.id);
+
+  clearCooldown("tier_plan_a");
+  clearCooldown("tier_plan_b");
+});
+
+check("粘性会话不锁死低优先级兜底上游：高优恢复后立即切回高优", () => {
+  const cfg = mkConfig(
+    [up("st_plan", { priority: 50 }), up("st_payg", { priority: 100 })],
+    { stickyTtlMin: 30, weights: { topK: 3 }, traffic: { enabled: false } },
+  );
+  const hash = "sess-tier";
+
+  markCooldown("st_plan", 60_000, "429");
+  const fellBack = selectAndAcquire(cfg, "m", hash);
+  assert.equal(fellBack.up?.id, "st_payg");
+  if (fellBack.up) releaseUpstream(fellBack.up.id);
+
+  // 高优恢复后，同一会话立即切回 st_plan，而不是继续粘在 st_payg
+  clearCooldown("st_plan");
+  const recovered = selectAndAcquire(cfg, "m", hash);
+  assert.equal(recovered.up?.id, "st_plan");
+  if (recovered.up) {
+    assert.equal(recovered.stickyHit, false);
+    releaseUpstream(recovered.up.id);
   }
 });
 

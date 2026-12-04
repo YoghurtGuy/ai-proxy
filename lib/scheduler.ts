@@ -599,15 +599,15 @@ export function selectAndAcquire(
     return { up: null, reason: "all_busy" };
   }
 
-  const priorities = available.map((u) => u.priority);
-  const pMin = Math.min(...priorities);
-  const pMax = Math.max(...priorities);
+  // 严格优先级分层：只在当前可用上游里优先级最高（priority 最小）的一档内部调度，
+  // 只有该档位全部冷却、并发满、额度见底或超斜率时才降级到下一档（如按量付费兜底）。
+  const pMin = Math.min(...available.map((u) => u.priority));
+  const tierCandidates = available.filter((u) => u.priority === pMin);
 
-  // 粘性会话是确定性优先，不参与加权抽签：同一对话必须落在同一上游，
-  // 否则上游的 KV cache 全废，这一步比均衡更重要。
-  // 粘性上游冷却、并发满、额度见底或触及斜率上限时已经不在 available 里，自然就退出了。
+  // 粘性会话只在最高可用档位内匹配：即使此前临时兜底到了低优先级上游，
+  // 只要高优先级套餐恢复可用，立刻切回套餐，避免被兜底上游吸住。
   if (stickyUpId) {
-    const stickyCandidate = available.find((u) => u.id === stickyUpId);
+    const stickyCandidate = tierCandidates.find((u) => u.id === stickyUpId);
     if (stickyCandidate) {
       const s = upState(stickyCandidate.id);
       s.inflight += 1;
@@ -617,12 +617,10 @@ export function selectAndAcquire(
     }
   }
 
-  const scored = available.map((u) => {
+  const scored = tierCandidates.map((u) => {
     const s = upState(u.id);
-    const priorityFactor = pMax > pMin ? 1 - (u.priority - pMin) / (pMax - pMin) : 1;
     const loadFactor = 1 - Math.min(1, s.inflight / u.concurrency);
     const score =
-      weights.priority * priorityFactor +
       weights.load * loadFactor +
       weights.quota * quotaFactor(u, s) +
       weights.errorRate * (1 - s.errEwma);

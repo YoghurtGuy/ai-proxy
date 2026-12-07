@@ -44,7 +44,42 @@ const HOP_BY_HOP = new Set([
   "proxy-authorization",
   "te",
   "trailer",
+  "expect",
+  "proxy-connection",
 ]);
+
+const LOCAL_FETCH_ERROR_CODES = new Set([
+  "UND_ERR_NOT_SUPPORTED",
+  "UND_ERR_INVALID_ARG",
+  "ERR_INVALID_URL",
+  "ERR_INVALID_CHAR",
+]);
+
+/** 提取 fetch 异常的根因摘要（包含 undici cause 的 code 与 message）。 */
+export function formatFetchError(err: unknown): string {
+  const e = err && typeof err === "object" ? (err as { message?: unknown; cause?: unknown }) : null;
+  const msg = typeof e?.message === "string" && e.message ? e.message : "未知错误";
+  const c = e?.cause && typeof e.cause === "object" ? (e.cause as { code?: unknown; message?: unknown }) : null;
+  if (!c) return msg;
+  const parts: string[] = [];
+  if (typeof c.code === "string" && c.code) parts.push(c.code);
+  if (typeof c.message === "string" && c.message && c.message !== msg) parts.push(c.message);
+  return parts.length > 0 ? `${msg} (${parts.join(": ")})` : msg;
+}
+
+/** 判断 fetch 异常是否为本地构造请求/参数错误（如非法头或非法 URL），避免把下游错误算到上游冷却头上。 */
+export function isLocalFetchError(err: unknown): boolean {
+  const checkOne = (target: unknown): boolean => {
+    if (!target || typeof target !== "object") return false;
+    const obj = target as { code?: unknown; name?: unknown };
+    if (typeof obj.code === "string" && LOCAL_FETCH_ERROR_CODES.has(obj.code)) return true;
+    if (obj.name === "NotSupportedError") return true;
+    return false;
+  };
+  if (checkOne(err)) return true;
+  const cause = err && typeof err === "object" ? (err as { cause?: unknown }).cause : undefined;
+  return checkOne(cause);
+}
 
 function jsonError(status: number, message: string, code = "proxy_error", extra?: Record<string, string>): Response {
   return Response.json(
@@ -181,7 +216,7 @@ function upstreamUrl(up: Upstream, path: string): string {
   return `${up.baseUrl.replace(/\/+$/, "")}${path}`;
 }
 
-function buildRequestHeaders(req: Request, up: Upstream): Headers {
+export function buildRequestHeaders(req: Request, up: Upstream): Headers {
   const headers = new Headers();
   req.headers.forEach((value, name) => {
     if (!HOP_BY_HOP.has(name.toLowerCase())) headers.set(name, value);
@@ -574,7 +609,9 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
           lastError = "客户端取消请求";
           break;
         }
-        if (settings.flex.fallbackToDefault) {
+        if (isLocalFetchError(err)) {
+          netErr = err as Error;
+        } else if (settings.flex.fallbackToDefault) {
           needFallback = true;
         } else {
           netErr = err as Error;
@@ -608,12 +645,18 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         lastError = "客户端取消请求";
         break;
       }
+      if (isLocalFetchError(netErr)) {
+        releaseUpstream(up.id);
+        lastStatus = 400;
+        lastError = `请求无法转发: ${formatFetchError(netErr)}`;
+        break;
+      }
       const fails = markFailure(up.id, 0);
       markCooldown(up.id, backoffMs(fails, settings), "network");
       releaseUpstream(up.id);
       excluded.add(up.id);
       lastStatus = 502;
-      lastError = `上游网络错误: ${netErr?.message ?? "未知错误"}`;
+      lastError = `上游网络错误: ${formatFetchError(netErr)}`;
       continue;
     }
 
@@ -723,5 +766,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   if (slopeRetryAfterSec !== undefined) {
     return jsonError(429, lastError, "slope_limited", { "retry-after": String(slopeRetryAfterSec) });
   }
-  return jsonError(lastStatus === 429 ? 429 : 502, lastError || "所有上游都失败了", "upstream_failed");
+  const httpStatus = lastStatus === 400 || lastStatus === 429 ? lastStatus : 502;
+  const errCode = lastStatus === 400 ? "invalid_request" : "upstream_failed";
+  return jsonError(httpStatus, lastError || "所有上游都失败了", errCode);
 }

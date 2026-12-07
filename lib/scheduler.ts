@@ -593,9 +593,10 @@ export function selectAndAcquire(
         retryAfterSec: Math.max(1, Math.ceil(minSlopeRetryMs / 1000)),
       };
     }
+    const allQuota = forModel.every((u) => quotaBlocks(u, upState(u.id)));
+    if (allQuota) return { up: null, reason: "quota_exhausted" };
     const anyCooling = forModel.some((u) => upState(u.id).cooldownUntil > now);
-    const anyQuota = forModel.some((u) => quotaBlocks(u, upState(u.id)));
-    if (anyCooling || anyQuota) return { up: null, reason: anyQuota ? "quota_exhausted" : "all_cooling" };
+    if (anyCooling) return { up: null, reason: "all_cooling" };
     return { up: null, reason: "all_busy" };
   }
 

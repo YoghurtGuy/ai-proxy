@@ -217,9 +217,9 @@ export const DEFAULT_SETTINGS: Settings = {
     burstQueueMaxSize: 50,
     slopeWindowSec: 30,
     slopeMaxGrowthRatio: 0.6,
-    slopeMinBaseline: 150,
+    slopeMinBaseline: 200,
     slopeQueueWaitMs: 12_000,
-    slopeQueueMaxSize: 100,
+    slopeQueueMaxSize: 400,
   },
   trace: {
     enabled: true,

@@ -16,8 +16,11 @@ import { compareLogRows, matchesLogFilter } from "../lib/log-query";
 import { readLogs } from "../lib/stats";
 import { generateLogId } from "../lib/mysql";
 import {
+  buildRequestHeaders,
+  formatFetchError,
   handleProxy,
   injectServiceTier,
+  isLocalFetchError,
   parseCooldownMs,
   rewriteModelInBody,
   sessionHash,
@@ -525,9 +528,9 @@ check("normalizeSettings 自动补全 traffic 默认值", () => {
   assert.equal(cfg.settings.traffic.burstQueueWaitMs, 3000);
   assert.equal(cfg.settings.traffic.slopeWindowSec, 30);
   assert.equal(cfg.settings.traffic.slopeMaxGrowthRatio, 0.6);
-  assert.equal(cfg.settings.traffic.slopeMinBaseline, 150);
+  assert.equal(cfg.settings.traffic.slopeMinBaseline, 200);
   assert.equal(cfg.settings.traffic.slopeQueueWaitMs, 12_000);
-  assert.equal(cfg.settings.traffic.slopeQueueMaxSize, 100);
+  assert.equal(cfg.settings.traffic.slopeQueueMaxSize, 400);
 });
 
 check("斜率保护：基线充足时限制超额增速，空窗后重置", () => {
@@ -1630,6 +1633,130 @@ check("粘性会话不锁死低优先级兜底上游：高优恢复后立即切�
   if (recovered.up) {
     assert.equal(recovered.stickyHit, false);
     releaseUpstream(recovered.up.id);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 17. 请求头剥离、本地 fetch 错误防雪崩与额度/冷却原因区分
+// ---------------------------------------------------------------------------
+
+check("buildRequestHeaders 剥离 expect 与 proxy-connection 等 hop-by-hop 头", () => {
+  const req = new Request("http://localhost/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      expect: "100-continue",
+      "proxy-connection": "keep-alive",
+      "content-type": "application/json",
+      "x-custom": "1",
+      authorization: "Bearer sk-old",
+    },
+    body: "{}",
+  });
+  const targetUp = normalizeConfig({ upstreams: [up("hdr_up", { apiKey: "sk-upstream-secret" })] }).upstreams[0];
+  const out = buildRequestHeaders(req, targetUp);
+  assert.equal(out.has("expect"), false);
+  assert.equal(out.has("proxy-connection"), false);
+  assert.equal(out.get("content-type"), "application/json");
+  assert.equal(out.get("x-custom"), "1");
+  assert.equal(out.get("authorization"), "Bearer sk-upstream-secret");
+});
+
+check("formatFetchError 与 isLocalFetchError 区分本地不支持错误与真实网络故障", () => {
+  const localErr = new TypeError("fetch failed", {
+    cause: Object.assign(new Error("expect header not supported"), {
+      name: "NotSupportedError",
+      code: "UND_ERR_NOT_SUPPORTED",
+    }),
+  });
+  assert.equal(isLocalFetchError(localErr), true);
+  const localMsg = formatFetchError(localErr);
+  assert.match(localMsg, /UND_ERR_NOT_SUPPORTED/);
+  assert.match(localMsg, /expect header not supported/);
+
+  const netErr = new TypeError("fetch failed", {
+    cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }),
+  });
+  assert.equal(isLocalFetchError(netErr), false);
+  const netMsg = formatFetchError(netErr);
+  assert.match(netMsg, /ECONNRESET/);
+});
+
+await checkAsync("handleProxy 本地 fetch 校验错误不触发上游冷却雪崩", async () => {
+  const prevFetch = globalThis.fetch;
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+  const upId = `local_err_${Date.now()}`;
+  const testCfg = normalizeConfig({
+    settings: {
+      maxAttempts: 3,
+      trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+      traffic: { enabled: false },
+      flex: { enabled: false },
+    },
+    upstreams: [up(upId, { flexEnabled: false }), up(`${upId}_b`, { flexEnabled: false })],
+    keys: [{ id: "k_local_err", name: "local-err-test", key: "sk-local-err-test", enabled: true }],
+  });
+  storeObj.config = testCfg;
+
+  let fetchCalls = 0;
+  try {
+    globalThis.fetch = (() => {
+      fetchCalls += 1;
+      return Promise.reject(
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("expect header not supported"), {
+            name: "NotSupportedError",
+            code: "UND_ERR_NOT_SUPPORTED",
+          }),
+        }),
+      );
+    }) as unknown as typeof fetch;
+
+    const res = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-local-err-test" },
+        body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(res.status, 400);
+    assert.equal(fetchCalls, 1);
+
+    const st = upState(upId);
+    assert.equal(st.failTotal, 0);
+    assert.equal(st.consecutiveFails, 0);
+    assert.equal(st.cooldownUntil, 0);
+    assert.equal(st.inflight, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+  }
+});
+
+check("selectAndAcquire 仅在所有匹配上游额度见底时返回 quota_exhausted，否则返回 all_cooling", () => {
+  const uQuota = up("q_empty", {
+    priority: 50,
+    quota: { provider: "volcengine-afp", accessKey: "a", secretKey: "b", minRemainingPct: 5 },
+  });
+  const uCooling = up("q_cooling", { priority: 100, quota: null });
+  const cfgMixed = mkConfig([uQuota, uCooling], { traffic: { enabled: false } });
+
+  upState("q_empty").quota = { remainingPct: 0, windows: {}, fetchedAt: Date.now() };
+  markCooldown("q_cooling", 60_000, "429");
+  try {
+    const mixedRes = selectAndAcquire(cfgMixed, "m", "");
+    assert.equal(mixedRes.up, null);
+    assert.equal(mixedRes.reason, "all_cooling");
+
+    const cfgOnlyQuota = mkConfig([uQuota], { traffic: { enabled: false } });
+    const quotaRes = selectAndAcquire(cfgOnlyQuota, "m", "");
+    assert.equal(quotaRes.up, null);
+    assert.equal(quotaRes.reason, "quota_exhausted");
+  } finally {
+    clearCooldown("q_cooling");
   }
 });
 

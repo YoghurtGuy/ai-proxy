@@ -216,11 +216,28 @@ function upstreamUrl(up: Upstream, path: string): string {
   return `${up.baseUrl.replace(/\/+$/, "")}${path}`;
 }
 
-export function buildRequestHeaders(req: Request, up: Upstream): Headers {
+/** 将配置的上游 baseUrl（常见为 .../api/v3 或 .../api/v1）解析为 System One 完整端点 URL。 */
+export function resolveSystemOneUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (/\/systemone$/i.test(trimmed)) return trimmed;
+  if (/\/v3$/i.test(trimmed)) return trimmed.replace(/\/v3$/i, "/v1/systemone");
+  return `${trimmed}/systemone`;
+}
+
+export function buildRequestHeaders(
+  req: Request,
+  up: Upstream,
+  defaultHeaders?: Record<string, string>,
+): Headers {
   const headers = new Headers();
   req.headers.forEach((value, name) => {
     if (!HOP_BY_HOP.has(name.toLowerCase())) headers.set(name, value);
   });
+  if (defaultHeaders) {
+    for (const [name, value] of Object.entries(defaultHeaders)) {
+      if (!headers.has(name)) headers.set(name, value);
+    }
+  }
   headers.set("authorization", `Bearer ${up.apiKey}`);
   return headers;
 }
@@ -262,11 +279,19 @@ function reasonMessage(reason: string): string {
   }
 }
 
-interface ProxyOptions {
+export interface ProxyOptions {
   /** 上游相对路径，例如 /chat/completions */
   path: string;
   /** 请求体和模型是否必须存在 */
   requireModel?: boolean;
+  /** 自定义上游 URL 解析函数（默认拼接 up.baseUrl + options.path） */
+  resolveUrl?: (up: Upstream) => string;
+  /** 客户端未传时默认补齐的请求头 */
+  defaultHeaders?: Record<string, string>;
+  /** 是否允许自动注入 service_tier: "flex"（默认 true） */
+  allowFlex?: boolean;
+  /** 是否允许按流式响应处理（默认 true） */
+  allowStream?: boolean;
 }
 
 interface RequestMeta {
@@ -377,7 +402,7 @@ function extractRequestMeta(rawBody: string, keyId: string): RequestMeta | null 
   }
   const isPlainObject = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
   const obj = isPlainObject ? (parsed as Record<string, unknown>) : null;
-  const model = obj && typeof obj.model === "string" ? obj.model : "";
+  const model = obj && typeof obj.model === "string" ? obj.model.trim() : "";
   const stream = Boolean(obj && obj.stream);
   const hash = model ? sessionHash(keyId, parsed) : "";
   const canInjectFlex = Boolean(obj && obj.service_tier === undefined);
@@ -417,7 +442,8 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     return jsonError(400, "请求体不是合法 JSON", "invalid_body");
   }
 
-  const { model, stream: streamRequested, hash, canInjectFlex } = meta;
+  const { model, stream: metaStream, hash, canInjectFlex } = meta;
+  const streamRequested = options.allowStream === false ? false : metaStream;
 
   if (options.requireModel !== false && !model) {
     return jsonError(400, "请求体缺少 model 字段", "missing_model");
@@ -551,7 +577,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
 
     const up = picked.up;
     lastUpId = up.id;
-    const url = upstreamUrl(up, options.path);
+    const url = options.resolveUrl ? options.resolveUrl(up) : upstreamUrl(up, options.path);
     const hasBody = Boolean(rawBody && req.method !== "GET" && req.method !== "HEAD");
     const upstreamModel = model ? resolveUpstreamModel(up, model) : "";
     const baseBody =
@@ -559,6 +585,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         ? rewriteModelInBody(rawBody ?? "", upstreamModel)
         : (rawBody ?? "");
     const canAutoFlex =
+      options.allowFlex !== false &&
       !up.quota &&
       up.flexEnabled &&
       isFlexWindowActive(settings.flex) &&
@@ -574,7 +601,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
 
     if (canAutoFlex) {
       const flexBody = injectServiceTier(baseBody, "flex");
-      const flexHeaders = buildRequestHeaders(req, up);
+      const flexHeaders = buildRequestHeaders(req, up, options.defaultHeaders);
       if (settings.flex.maxWaitTimeoutMs > 0 && !flexHeaders.has("x-ark-max-wait-timeout-ms")) {
         flexHeaders.set("X-Ark-Max-Wait-Timeout-Ms", String(settings.flex.maxWaitTimeoutMs));
       }
@@ -625,7 +652,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         usedTier = "default-fallback";
       }
       sentBody = baseBody;
-      const headers = buildRequestHeaders(req, up);
+      const headers = buildRequestHeaders(req, up, options.defaultHeaders);
       try {
         upstreamRes = await fetch(url, {
           method: req.method,
@@ -769,4 +796,18 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   const httpStatus = lastStatus === 400 || lastStatus === 429 ? lastStatus : 502;
   const errCode = lastStatus === 400 ? "invalid_request" : "upstream_failed";
   return jsonError(httpStatus, lastError || "所有上游都失败了", errCode);
+}
+
+/** 火山方舟 System One API（beta）专用转发入口：自动映射 /v3 -> /v1/systemone、补齐 beta 头并禁用 flex 与流式。 */
+export function handleSystemOneProxy(req: Request): Promise<Response> {
+  return handleProxy(req, {
+    path: "/systemone",
+    resolveUrl: (up) => resolveSystemOneUrl(up.baseUrl),
+    defaultHeaders: {
+      "ark-beta-systemone-api": "true",
+      "content-type": "application/json",
+    },
+    allowFlex: false,
+    allowStream: false,
+  });
 }

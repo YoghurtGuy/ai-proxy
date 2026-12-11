@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { lineScanner, prepareTraceBody } from "../lib/stream";
+import { lineScanner, prepareTraceBody, usageFromJsonBody } from "../lib/stream";
 import { compareLogRows, matchesLogFilter } from "../lib/log-query";
 import { readLogs } from "../lib/stats";
 import { generateLogId } from "../lib/mysql";
@@ -19,9 +19,11 @@ import {
   buildRequestHeaders,
   formatFetchError,
   handleProxy,
+  handleSystemOneProxy,
   injectServiceTier,
   isLocalFetchError,
   parseCooldownMs,
+  resolveSystemOneUrl,
   rewriteModelInBody,
   sessionHash,
   shouldFallbackFromFlex,
@@ -1758,6 +1760,188 @@ check("selectAndAcquire 仅在所有匹配上游额度见底时返回 quota_exha
   } finally {
     clearCooldown("q_cooling");
   }
+});
+
+// ---------------------------------------------------------------------------
+// 18. 火山方舟 System One API（beta）支持
+// ---------------------------------------------------------------------------
+
+check("resolveSystemOneUrl 正确映射各类上游 baseUrl", () => {
+  assert.equal(
+    resolveSystemOneUrl("https://ark.cn-beijing.volces.com/api/v3"),
+    "https://ark.cn-beijing.volces.com/api/v1/systemone",
+  );
+  assert.equal(
+    resolveSystemOneUrl("https://ark.cn-beijing.volces.com/api/v3/"),
+    "https://ark.cn-beijing.volces.com/api/v1/systemone",
+  );
+  assert.equal(
+    resolveSystemOneUrl("https://ark.cn-beijing.volces.com/api/v1"),
+    "https://ark.cn-beijing.volces.com/api/v1/systemone",
+  );
+  assert.equal(
+    resolveSystemOneUrl("https://ark.cn-beijing.volces.com/api/v1/systemone"),
+    "https://ark.cn-beijing.volces.com/api/v1/systemone",
+  );
+  assert.equal(
+    resolveSystemOneUrl("http://127.0.0.1:8787/v1"),
+    "http://127.0.0.1:8787/v1/systemone",
+  );
+  assert.equal(
+    resolveSystemOneUrl("https://ark.cn-beijing.volces.com/api/plan/v3"),
+    "https://ark.cn-beijing.volces.com/api/plan/v1/systemone",
+  );
+});
+
+check("buildRequestHeaders 支持 defaultHeaders 且不覆盖客户端显式传入值", () => {
+  const targetUp = normalizeConfig({ upstreams: [up("sys_hdr_up", { apiKey: "sk-up" })] }).upstreams[0];
+  const reqDefault = new Request("http://localhost/v1/systemone", {
+    method: "POST",
+    headers: { authorization: "Bearer sk-client" },
+    body: "{}",
+  });
+  const outDefault = buildRequestHeaders(reqDefault, targetUp, {
+    "ark-beta-systemone-api": "true",
+    "content-type": "application/json",
+  });
+  assert.equal(outDefault.get("ark-beta-systemone-api"), "true");
+  assert.equal(outDefault.get("content-type"), "application/json");
+  assert.equal(outDefault.get("authorization"), "Bearer sk-up");
+
+  const reqExplicit = new Request("http://localhost/v1/systemone", {
+    method: "POST",
+    headers: { "ark-beta-systemone-api": "false", "content-type": "application/json" },
+    body: "{}",
+  });
+  const outExplicit = buildRequestHeaders(reqExplicit, targetUp, {
+    "ark-beta-systemone-api": "true",
+    "content-type": "application/json",
+  });
+  assert.equal(outExplicit.get("ark-beta-systemone-api"), "false");
+});
+
+check("usageFromJsonBody 解析 System One 的 input_tokens / output_tokens / cached_tokens", () => {
+  const basic = usageFromJsonBody(
+    JSON.stringify({
+      answers: { refund_requested_v1: { type: "noul", noul: 0.96 } },
+      usage: { input_tokens: 76, output_tokens: 0 },
+    }),
+  );
+  assert.deepEqual(basic, { pt: 76, ct: 0, exact: true });
+
+  const cached = usageFromJsonBody(
+    JSON.stringify({
+      answers: { routing_team_v1: { type: "choice", choice: "质量", confidence: 0.95 } },
+      usage: { input_tokens: 1200, output_tokens: 0, input_tokens_details: { cached_tokens: 800 } },
+    }),
+  );
+  assert.deepEqual(cached, { pt: 1200, ct: 0, cachedPt: 800, exact: true });
+});
+
+await checkAsync("handleSystemOneProxy 自动映射 URL、补齐 beta 头、重写模型、禁用 Flex/流式并支持换号", async () => {
+  const prevFetch = globalThis.fetch;
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+
+  const ts = Date.now();
+  const up1Id = `sys_up1_${ts}`;
+  const up2Id = `sys_up2_${ts}`;
+  const testCfg = normalizeConfig({
+    settings: {
+      maxAttempts: 3,
+      trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+      traffic: { enabled: false },
+      flex: { enabled: true, startTime: "00:00", endTime: "00:00", maxWaitTimeoutMs: 60_000, fallbackToDefault: true },
+    },
+    upstreams: [
+      up(up1Id, {
+        baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+        apiKey: "sk-sys-1",
+        priority: 10,
+        flexEnabled: true,
+        modelMap: { "doubao-seed-2.1-lite": "doubao-seed-2-1-lite-260915" },
+      }),
+      up(up2Id, {
+        baseUrl: "https://ark.cn-beijing.volces.com/api/v1",
+        apiKey: "sk-sys-2",
+        priority: 20,
+        flexEnabled: true,
+        modelMap: { "doubao-seed-2.1-lite": "doubao-seed-2-1-lite-260915" },
+      }),
+    ],
+    keys: [{ id: "k_sys_test", name: "sys-test", key: "sk-sys-test", enabled: true }],
+  });
+  storeObj.config = testCfg;
+
+  const calls: { url: string; betaHeader: string | null; body: Record<string, unknown> }[] = [];
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const bodyObj = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      calls.push({
+        url: String(input),
+        betaHeader: headers.get("ark-beta-systemone-api"),
+        body: bodyObj,
+      });
+      if (calls.length === 1) {
+        return Response.json({ error: { message: "rate limited" } }, { status: 429, headers: { "retry-after": "1" } });
+      }
+      return Response.json({
+        answers: { refund_requested_v1: { type: "noul", noul: 0.96 } },
+        usage: { input_tokens: 76, output_tokens: 0 },
+      });
+    }) as unknown as typeof fetch;
+
+    const reqPayload = {
+      model: "doubao-seed-2.1-lite",
+      stream: true,
+      state: { ticket_id: "ticket-001", customer_message: "杯子有裂纹，申请退款" },
+      questions: {
+        refund_requested_v1: {
+          type: "noul",
+          instructions: "判断客户是否明确提出了退款诉求。",
+        },
+      },
+    };
+    const res = await handleSystemOneProxy(
+      new Request("http://localhost/api/v1/systemone", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-sys-test" },
+        body: JSON.stringify(reqPayload),
+      }),
+    );
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { answers?: Record<string, unknown>; usage?: Record<string, unknown> };
+    assert.equal((json.answers?.refund_requested_v1 as { noul?: number })?.noul, 0.96);
+    assert.equal(json.usage?.input_tokens, 76);
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, "https://ark.cn-beijing.volces.com/api/v1/systemone");
+    assert.equal(calls[1].url, "https://ark.cn-beijing.volces.com/api/v1/systemone");
+    assert.equal(calls[0].betaHeader, "true");
+    assert.equal(calls[1].betaHeader, "true");
+    for (const c of calls) {
+      assert.equal(c.body.model, "doubao-seed-2-1-lite-260915");
+      assert.equal(c.body.service_tier, undefined);
+      assert.deepEqual(c.body.state, reqPayload.state);
+      assert.deepEqual(c.body.questions, reqPayload.questions);
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+    clearCooldown(up1Id);
+    clearCooldown(up2Id);
+  }
+});
+
+check("authHint 对 /api/v1 与 /api/v1/systemone 错用 ark- key 给出提示", () => {
+  assert.match(authHint("https://ark.cn-beijing.volces.com/api/v1", "ark-d6abcdef", 401), /套餐 key 在这里无效/);
+  assert.match(
+    authHint("https://ark.cn-beijing.volces.com/api/v1/systemone", "ark-d6abcdef", 401),
+    /套餐 key 在这里无效/,
+  );
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，有失败" : ""}`);

@@ -66,6 +66,67 @@ const server = Bun.serve({
       });
     }
 
+    if (url.pathname.endsWith("/systemone")) {
+      if (req.headers.get("ark-beta-systemone-api") !== "true") {
+        return Response.json(
+          { error: { message: "Missing header: ark-beta-systemone-api: true", type: "BadRequest", code: "MissingParameter" } },
+          { status: 400 },
+        );
+      }
+      const body = (await req.json().catch(() => ({}))) as {
+        model?: string;
+        state?: unknown;
+        questions?: Record<string, { type?: string; criteria?: unknown }>;
+      };
+      const model = typeof body.model === "string" ? body.model.trim() : "";
+      if (!model) {
+        return Response.json(
+          { error: { message: "Missing required parameter: model", type: "BadRequest", code: "MissingParameter" } },
+          { status: 400 },
+        );
+      }
+      if (model === "always-429") {
+        return Response.json(
+          { error: { message: "This model is rate limited" } },
+          { status: 429, headers: { "retry-after": "7" } },
+        );
+      }
+      if (model === "always-500") {
+        return new Response("<html>boom</html>", { status: 500, headers: { "content-type": "text/html" } });
+      }
+
+      const answers: Record<string, unknown> = {};
+      for (const [qid, q] of Object.entries(body.questions ?? {})) {
+        if (q?.type === "choice") {
+          const keys = q.criteria && typeof q.criteria === "object" && !Array.isArray(q.criteria)
+            ? Object.keys(q.criteria as Record<string, unknown>)
+            : ["default"];
+          const first = keys[0] ?? "default";
+          const probabilities: Record<string, number> = {};
+          keys.forEach((k, idx) => {
+            probabilities[k] = idx === 0 ? 0.92 : Number(((0.08) / Math.max(1, keys.length - 1)).toFixed(4));
+          });
+          answers[qid] = { type: "choice", choice: first, probabilities, confidence: 0.92 };
+        } else if (q?.type === "score") {
+          const list = Array.isArray(q.criteria) ? q.criteria : ["低", "高"];
+          const legend: Record<string, unknown> = {};
+          const probabilities: Record<string, number> = {};
+          list.forEach((item, idx) => {
+            legend[String(idx)] = item;
+            probabilities[String(idx)] = idx === list.length - 1 ? 0.85 : Number((0.15 / Math.max(1, list.length - 1)).toFixed(4));
+          });
+          answers[qid] = { type: "score", score: Math.max(0, list.length - 1) * 0.85, probabilities, legend, confidence: 0.85 };
+        } else {
+          answers[qid] = { type: "noul", noul: 0.96 };
+        }
+      }
+
+      return Response.json({
+        answers,
+        usage: { input_tokens: 76, output_tokens: 0 },
+      });
+    }
+
     return Response.json({ error: { message: `mock 不认识这个路径: ${url.pathname}` } }, { status: 404 });
   },
 });

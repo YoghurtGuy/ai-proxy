@@ -171,7 +171,7 @@ function extractMessageParts(content: unknown): { text: string; images: string[]
         texts.push(p.text);
         continue;
       }
-      if (p.type === "image_url") {
+      if (p.type === "image_url" || p.type === "image") {
         const imgUrl =
           typeof p.image_url === "string"
             ? p.image_url
@@ -182,9 +182,23 @@ function extractMessageParts(content: unknown): { text: string; images: string[]
           images.push(imgUrl);
         } else if (typeof imgUrl === "string" && imgUrl) {
           texts.push(`[图片: ${imgUrl}]`);
+        } else if (typeof p.file_id === "string" && p.file_id) {
+          texts.push(`[图片 file_id: ${p.file_id}]`);
         } else {
           texts.push("[图片]");
         }
+        continue;
+      }
+      if (p.type === "video") {
+        const videoUrl = typeof p.video_url === "string" ? p.video_url : "";
+        const label = videoUrl ? (videoUrl.length > 160 ? `${videoUrl.slice(0, 160)}…` : videoUrl) : typeof p.file_id === "string" ? `file_id: ${p.file_id}` : "";
+        texts.push(label ? `[视频: ${label}]` : "[视频]");
+        continue;
+      }
+      if (p.type === "audio") {
+        const audioUrl = typeof p.audio_url === "string" ? p.audio_url : "";
+        const label = audioUrl ? (audioUrl.length > 160 ? `${audioUrl.slice(0, 160)}…` : audioUrl) : typeof p.file_id === "string" ? `file_id: ${p.file_id}` : "";
+        texts.push(label ? `[音频: ${label}]` : "[音频]");
         continue;
       }
       texts.push(JSON.stringify(p));
@@ -217,6 +231,40 @@ function parseInputMessages(raw: string | null): ParsedMessage[] | null {
     }
     if (typeof obj.input === "string") {
       return [{ role: "input", text: obj.input, images: [] }];
+    }
+    if (obj.state !== undefined && obj.questions && typeof obj.questions === "object" && !Array.isArray(obj.questions)) {
+      const items: ParsedMessage[] = [];
+      if (Array.isArray(obj.state)) {
+        const parts = extractMessageParts(obj.state);
+        items.push({ role: "state", text: parts.text, images: parts.images });
+      } else if (typeof obj.state === "string") {
+        items.push({ role: "state", text: obj.state, images: [] });
+      } else {
+        items.push({ role: "state", text: JSON.stringify(obj.state, null, 2), images: [] });
+      }
+      for (const [qid, rawQuestion] of Object.entries(obj.questions as Record<string, unknown>)) {
+        if (rawQuestion && typeof rawQuestion === "object" && !Array.isArray(rawQuestion)) {
+          const q = rawQuestion as Record<string, unknown>;
+          const lines: string[] = [];
+          if (typeof q.type === "string") lines.push(`type: ${q.type}`);
+          if (q.instructions !== undefined) {
+            lines.push(
+              `instructions: ${typeof q.instructions === "string" ? q.instructions : JSON.stringify(q.instructions)}`,
+            );
+          }
+          if (q.criteria !== undefined) {
+            lines.push(`criteria: ${JSON.stringify(q.criteria, null, 2)}`);
+          }
+          items.push({
+            role: `question · ${qid}`,
+            text: lines.length > 0 ? lines.join("\n") : JSON.stringify(rawQuestion, null, 2),
+            images: [],
+          });
+        } else {
+          items.push({ role: `question · ${qid}`, text: JSON.stringify(rawQuestion, null, 2), images: [] });
+        }
+      }
+      return items;
     }
     return null;
   } catch {
@@ -265,6 +313,39 @@ function parseOutputBody(raw: string | null): ParsedOutput | null {
     // 3. Responses API 非流式 output_text
     if (typeof obj.output_text === "string") {
       return { content: obj.output_text, reasoning: "", toolCalls: [] };
+    }
+    // 4. System One API answers
+    if (obj.answers && typeof obj.answers === "object" && !Array.isArray(obj.answers)) {
+      const lines = Object.entries(obj.answers as Record<string, unknown>).map(([qid, rawAns]) => {
+        if (!rawAns || typeof rawAns !== "object" || Array.isArray(rawAns)) {
+          return `${qid}: ${JSON.stringify(rawAns)}`;
+        }
+        const ans = rawAns as Record<string, unknown>;
+        const type = typeof ans.type === "string" ? ans.type : "unknown";
+        if (type === "noul" && typeof ans.noul === "number") {
+          return `[noul] ${qid}: ${(ans.noul * 100).toFixed(1)}% (${ans.noul})`;
+        }
+        if (type === "choice") {
+          const conf = typeof ans.confidence === "number" ? ` · 置信度 ${(ans.confidence * 100).toFixed(1)}%` : "";
+          const probs =
+            ans.probabilities && typeof ans.probabilities === "object"
+              ? `\n  probabilities: ${JSON.stringify(ans.probabilities)}`
+              : "";
+          return `[choice] ${qid}: ${JSON.stringify(ans.choice)}${conf}${probs}`;
+        }
+        if (type === "score" && typeof ans.score === "number") {
+          const conf = typeof ans.confidence === "number" ? ` · 置信度 ${(ans.confidence * 100).toFixed(1)}%` : "";
+          const probs =
+            ans.probabilities && typeof ans.probabilities === "object"
+              ? `\n  probabilities: ${JSON.stringify(ans.probabilities)}`
+              : "";
+          const legend =
+            ans.legend && typeof ans.legend === "object" ? `\n  legend: ${JSON.stringify(ans.legend)}` : "";
+          return `[score] ${qid}: ${ans.score}${conf}${probs}${legend}`;
+        }
+        return `[${type}] ${qid}: ${JSON.stringify(ans)}`;
+      });
+      return { content: lines.join("\n\n"), reasoning: "", toolCalls: [] };
     }
     return null;
   } catch {

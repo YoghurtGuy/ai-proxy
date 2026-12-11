@@ -28,6 +28,29 @@ curl http://localhost:3000/v1/chat/completions \
 
 Base URL 填 `http://<host>:3000/v1`，和 OpenAI 完全一致。
 
+同时支持火山方舟 **System One API（beta）**，提供两个兼容入口（任选其一即可）：
+
+- `POST http://<host>:3000/v1/systemone`（复用 `http://<host>:3000/v1` 前缀）
+- `POST http://<host>:3000/api/v1/systemone`（与火山方舟原始路径一致，客户端只需替换域名）
+
+```bash
+curl http://localhost:3000/api/v1/systemone \
+  -H "Authorization: Bearer sk-你创建的key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "doubao-seed-2-1-lite-260915",
+    "state": { "customer_message": "杯子有裂纹，申请退款" },
+    "questions": {
+      "refund_requested_v1": {
+        "type": "noul",
+        "instructions": "判断客户是否明确提出了退款诉求。"
+      }
+    }
+  }'
+```
+
+> 代理会自动补齐 `ark-beta-systemone-api: true` 请求头，并将按量计费上游的 `/api/v3` 自动映射为 `/api/v1/systemone`（System One 不支持流式和 `service_tier: "flex"`，转发时会自动跳过 Flex 注入）。
+
 ---
 
 ## 环境变量

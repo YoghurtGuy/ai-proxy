@@ -1,4 +1,5 @@
 import { adminHandler, readJson } from "@/lib/admin";
+import { resolveSystemOneUrl } from "@/lib/forward";
 import { authHint } from "@/lib/hints";
 import { listUpstreamModels } from "@/lib/models";
 import { pruneRuntime } from "@/lib/scheduler";
@@ -65,6 +66,34 @@ async function testUpstream(baseUrl: string, apiKey: string) {
         ok: true,
         status: res.status,
         detail: `该上游不提供 /models（HTTP ${modelsStatus}），已用空请求确认 /chat/completions 可达`,
+      });
+    }
+    if (res.status !== 404 && res.status !== 405) {
+      return result({ ok: false, status: res.status, detail: text.slice(0, 300) });
+    }
+  } catch (err) {
+    return result({ ok: false, status: 0, detail: (err as Error).message });
+  }
+
+  // 第三步：兜底探 System One 端点（适用于单独配置了 /api/v1 或 /api/v1/systemone 的上游）
+  try {
+    const sysUrl = resolveSystemOneUrl(base);
+    const res = await fetch(sysUrl, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "content-type": "application/json",
+        "ark-beta-systemone-api": "true",
+      },
+      body: "{}",
+      signal: AbortSignal.timeout(15_000),
+    });
+    const text = await res.text();
+    if (res.ok || res.status === 400 || res.status === 422) {
+      return result({
+        ok: true,
+        status: res.status,
+        detail: `已用空请求确认 System One 端点可达（${sysUrl}）`,
       });
     }
     return result({ ok: false, status: res.status, detail: text.slice(0, 300) });

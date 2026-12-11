@@ -13,7 +13,7 @@ export function authHint(baseUrl: string, apiKey: string, status: number): strin
   const isPlanKey = key.startsWith("ark-");
   const atPlan = /\/api\/plan\/v3$/.test(base);
   const atCoding = /\/api\/coding\/v3$/.test(base);
-  const atDataPlane = /\/api\/v3$/.test(base);
+  const atDataPlane = /\/api\/v3$/.test(base) || /\/api\/v1(\/systemone)?$/.test(base);
 
   if (isPlanKey && atDataPlane) {
     return "ark- 开头的是套餐专属 key：Agent Plan 要用 https://ark.cn-beijing.volces.com/api/plan/v3，Coding Plan 用 /api/coding/v3。/api/v3 是按量计费入口，套餐 key 在这里无效。";

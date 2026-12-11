@@ -314,7 +314,7 @@ function parseOutputBody(raw: string | null): ParsedOutput | null {
     if (typeof obj.output_text === "string") {
       return { content: obj.output_text, reasoning: "", toolCalls: [] };
     }
-    // 4. System One API answers
+    // 4. System One / OpenRouter Decisions API answers
     if (obj.answers && typeof obj.answers === "object" && !Array.isArray(obj.answers)) {
       const lines = Object.entries(obj.answers as Record<string, unknown>).map(([qid, rawAns]) => {
         if (!rawAns || typeof rawAns !== "object" || Array.isArray(rawAns)) {
@@ -322,16 +322,18 @@ function parseOutputBody(raw: string | null): ParsedOutput | null {
         }
         const ans = rawAns as Record<string, unknown>;
         const type = typeof ans.type === "string" ? ans.type : "unknown";
-        if (type === "noul" && typeof ans.noul === "number") {
-          return `[noul] ${qid}: ${(ans.noul * 100).toFixed(1)}% (${ans.noul})`;
+        const noulVal = typeof ans.noul === "number" ? ans.noul : typeof ans.probability === "number" ? ans.probability : null;
+        if ((type === "noul" || (type === "unknown" && ans.choice === undefined && ans.selected === undefined && ans.score === undefined)) && noulVal !== null) {
+          return `[noul] ${qid}: ${(noulVal * 100).toFixed(1)}% (${noulVal})`;
         }
-        if (type === "choice") {
+        const choiceVal = ans.choice !== undefined ? ans.choice : ans.selected;
+        if (type === "choice" || (type === "unknown" && choiceVal !== undefined)) {
           const conf = typeof ans.confidence === "number" ? ` · 置信度 ${(ans.confidence * 100).toFixed(1)}%` : "";
           const probs =
             ans.probabilities && typeof ans.probabilities === "object"
               ? `\n  probabilities: ${JSON.stringify(ans.probabilities)}`
               : "";
-          return `[choice] ${qid}: ${JSON.stringify(ans.choice)}${conf}${probs}`;
+          return `[choice] ${qid}: ${JSON.stringify(choiceVal)}${conf}${probs}`;
         }
         if (type === "score" && typeof ans.score === "number") {
           const conf = typeof ans.confidence === "number" ? ` · 置信度 ${(ans.confidence * 100).toFixed(1)}%` : "";
@@ -342,6 +344,11 @@ function parseOutputBody(raw: string | null): ParsedOutput | null {
           const legend =
             ans.legend && typeof ans.legend === "object" ? `\n  legend: ${JSON.stringify(ans.legend)}` : "";
           return `[score] ${qid}: ${ans.score}${conf}${probs}${legend}`;
+        }
+        if (type === "box") {
+          const conf = typeof ans.confidence === "number" ? ` · 置信度 ${(ans.confidence * 100).toFixed(1)}%` : "";
+          const coords = ans.boxes ?? ans.box ?? ans.coordinate ?? ans;
+          return `[box] ${qid}:${conf}\n  ${JSON.stringify(coords)}`;
         }
         return `[${type}] ${qid}: ${JSON.stringify(ans)}`;
       });

@@ -1,5 +1,5 @@
 import { listAgentPlanModels, type AgentPlanModel } from "./quota/volcengine";
-import type { Upstream } from "./types";
+import { isDecisionsOnlyBaseUrl, isOpenRouterBaseUrl, openRouterApiV1Base, type Upstream } from "./types";
 
 /**
  * 上游模型列表。三条来源，按代价从低到高尝试：
@@ -30,9 +30,16 @@ function isAgentPlanEndpoint(baseUrl: string): boolean {
   return /\/api\/plan(\/v3)?$/.test(baseUrl.replace(/\/+$/, ""));
 }
 
-async function probeModelsEndpoint(base: string, apiKey: string): Promise<{ models: string[]; error?: string }> {
+/** 构造 OpenRouter 模型列表 URL（默认按端点类型自动选择 all 或 decisions，以包含决策模型）。 */
+export function openRouterModelsUrl(baseUrl: string, modality?: "all" | "decisions"): string {
+  const v1Base = openRouterApiV1Base(baseUrl);
+  const effective = modality ?? (isDecisionsOnlyBaseUrl(baseUrl) ? "decisions" : "all");
+  return `${v1Base}/models?output_modalities=${effective}`;
+}
+
+async function probeModelsEndpoint(modelsUrl: string, apiKey: string): Promise<{ models: string[]; error?: string }> {
   try {
-    const res = await fetch(`${base}/models`, {
+    const res = await fetch(modelsUrl, {
       headers: { authorization: `Bearer ${apiKey.trim()}` },
       signal: AbortSignal.timeout(10_000),
     });
@@ -45,13 +52,14 @@ async function probeModelsEndpoint(base: string, apiKey: string): Promise<{ mode
   }
 }
 
-async function resolve(up: Upstream): Promise<UpstreamModels> {
+async function resolve(up: Upstream, modality?: "all" | "decisions"): Promise<UpstreamModels> {
   const base = up.baseUrl.replace(/\/+$/, "");
   const configured = up.models.filter((m) => m !== "*");
 
   // 1. 数据面 /models（Agent Plan 入口跳过）
   if (!isAgentPlanEndpoint(base)) {
-    const probed = await probeModelsEndpoint(base, up.apiKey);
+    const modelsUrl = isOpenRouterBaseUrl(base) ? openRouterModelsUrl(base, modality) : `${base}/models`;
+    const probed = await probeModelsEndpoint(modelsUrl, up.apiKey);
     if (probed.models.length > 0) return { models: probed.models, source: "models-api" };
     if (!up.quota?.accessKey) {
       return { models: configured, source: "configured", error: probed.error };
@@ -76,20 +84,27 @@ async function resolve(up: Upstream): Promise<UpstreamModels> {
 
 export async function listUpstreamModels(
   up: Upstream,
-  opts: { refresh?: boolean; now?: number } = {},
+  opts: { refresh?: boolean; now?: number; modality?: "all" | "decisions" } = {},
 ): Promise<UpstreamModels> {
   const now = opts.now ?? Date.now();
+  const cacheKey = opts.modality ? `${up.id}:${opts.modality}` : up.id;
   if (!opts.refresh) {
-    const hit = cache.get(up.id);
+    const hit = cache.get(cacheKey);
     if (hit && now - hit.at < TTL_MS) return hit;
   }
-  const result = await resolve(up);
-  cache.set(up.id, { ...result, at: now });
+  const result = await resolve(up, opts.modality);
+  cache.set(cacheKey, { ...result, at: now });
   return result;
 }
 
 /** 配置变更后清掉对应上游的缓存。 */
 export function clearModelCache(upstreamId?: string): void {
-  if (upstreamId) cache.delete(upstreamId);
-  else cache.clear();
+  if (upstreamId) {
+    cache.delete(upstreamId);
+    for (const k of cache.keys()) {
+      if (k.startsWith(`${upstreamId}:`)) cache.delete(k);
+    }
+  } else {
+    cache.clear();
+  }
 }

@@ -47,15 +47,19 @@ import {
   calculateModelCost,
   canonicalModelName,
   findModelPricing,
+  isDecisionsOnlyBaseUrl,
   isFlexWindowActive,
+  isOpenRouterBaseUrl,
   isPayAsYouGoUpstream,
   mergeBuckets,
   normalizeConfig,
+  openRouterApiV1Base,
   resolveUpstreamModel,
   upstreamSupportsModel,
 } from "../lib/types";
 import { formatCost } from "../lib/format";
 import { authHint } from "../lib/hints";
+import { listUpstreamModels } from "../lib/models";
 import { signRequest, fetchVolcengineQuota, listAgentPlanModels } from "../lib/quota/volcengine";
 
 // 隔离本地 .env.local 中的 MYSQL_URL，避免跑自检时把测试请求写入线上/本地库
@@ -2064,6 +2068,205 @@ await checkAsync("handleSystemOneProxy 仅调度按量付费上游，跳过高�
     clearCooldown(planId);
     clearCooldown(paygId);
   }
+});
+
+// ---------------------------------------------------------------------------
+// 19. OpenRouter 上游与决策模型（Decisions API）支持
+// ---------------------------------------------------------------------------
+
+check("OpenRouter URL 识别、v1 归一化与 Decisions 端点映射", () => {
+  assert.equal(isOpenRouterBaseUrl("https://openrouter.ai/api/v1"), true);
+  assert.equal(isOpenRouterBaseUrl("https://openrouter.ai/api/alpha/decisions"), true);
+  assert.equal(isOpenRouterBaseUrl("http://127.0.0.1:8787/api/alpha/decisions"), true);
+  assert.equal(isOpenRouterBaseUrl("https://ark.cn-beijing.volces.com/api/v3"), false);
+
+  assert.equal(isDecisionsOnlyBaseUrl("https://openrouter.ai/api/alpha/decisions"), true);
+  assert.equal(isDecisionsOnlyBaseUrl("https://ark.cn-beijing.volces.com/api/v1/systemone"), true);
+  assert.equal(isDecisionsOnlyBaseUrl("https://openrouter.ai/api/v1"), false);
+
+  assert.equal(openRouterApiV1Base("https://openrouter.ai/api/alpha/decisions"), "https://openrouter.ai/api/v1");
+  assert.equal(openRouterApiV1Base("https://openrouter.ai/api/v1"), "https://openrouter.ai/api/v1");
+  assert.equal(openRouterApiV1Base("https://openrouter.ai"), "https://openrouter.ai/api/v1");
+
+  assert.equal(resolveSystemOneUrl("https://openrouter.ai/api/v1"), "https://openrouter.ai/api/alpha/decisions");
+  assert.equal(resolveSystemOneUrl("https://openrouter.ai"), "https://openrouter.ai/api/alpha/decisions");
+  assert.equal(
+    resolveSystemOneUrl("https://openrouter.ai/api/alpha/decisions"),
+    "https://openrouter.ai/api/alpha/decisions",
+  );
+});
+
+check("buildRequestHeaders 对 OpenRouter 剥离 ark-beta-systemone-api 并补齐 x-title", () => {
+  const orUp = normalizeConfig({
+    upstreams: [up("or_hdr", { baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-v1-abc" })],
+  }).upstreams[0];
+
+  const req1 = new Request("http://localhost/api/alpha/decisions", {
+    method: "POST",
+    headers: { "ark-beta-systemone-api": "true", authorization: "Bearer sk-client" },
+    body: "{}",
+  });
+  const out1 = buildRequestHeaders(
+    req1,
+    orUp,
+    { "content-type": "application/json", "x-title": "ai-proxy" },
+    ["ark-beta-systemone-api"],
+  );
+  assert.equal(out1.has("ark-beta-systemone-api"), false);
+  assert.equal(out1.get("x-title"), "ai-proxy");
+  assert.equal(out1.get("authorization"), "Bearer sk-or-v1-abc");
+
+  const req2 = new Request("http://localhost/api/alpha/decisions", {
+    method: "POST",
+    headers: { "X-Title": "JEV Result Judge", "ark-beta-systemone-api": "true" },
+    body: "{}",
+  });
+  const out2 = buildRequestHeaders(
+    req2,
+    orUp,
+    { "content-type": "application/json", "x-title": "ai-proxy" },
+    ["ark-beta-systemone-api"],
+  );
+  assert.equal(out2.get("x-title"), "JEV Result Judge");
+  assert.equal(out2.has("ark-beta-systemone-api"), false);
+});
+
+await checkAsync("handleSystemOneProxy 转发到 OpenRouter Decisions、透传多模态、禁用 Flex 并支持 402 换号", async () => {
+  const prevFetch = globalThis.fetch;
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+
+  const ts = Date.now();
+  const or1Id = `or_dec_1_${ts}`;
+  const or2Id = `or_dec_2_${ts}`;
+  storeObj.config = normalizeConfig({
+    settings: {
+      maxAttempts: 3,
+      trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+      traffic: { enabled: false },
+      flex: { enabled: true, startTime: "00:00", endTime: "00:00", maxWaitTimeoutMs: 60_000, fallbackToDefault: true },
+    },
+    upstreams: [
+      up(or1Id, {
+        baseUrl: "https://openrouter.ai/api/v1",
+        apiKey: "sk-or-v1-primary",
+        priority: 10,
+        flexEnabled: true,
+        models: ["typesafe/jev-1.14"],
+      }),
+      up(or2Id, {
+        baseUrl: "https://openrouter.ai/api/alpha/decisions",
+        apiKey: "sk-or-v1-backup",
+        priority: 20,
+        flexEnabled: true,
+        models: ["typesafe/jev-1.14"],
+      }),
+    ],
+    keys: [{ id: "k_or_test", name: "or-test", key: "sk-or-test", enabled: true }],
+  });
+
+  const calls: { url: string; hasArkBeta: boolean; xTitle: string | null; body: Record<string, unknown> }[] = [];
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const bodyObj = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      calls.push({
+        url: String(input),
+        hasArkBeta: headers.has("ark-beta-systemone-api"),
+        xTitle: headers.get("x-title"),
+        body: bodyObj,
+      });
+      if (calls.length === 1) {
+        return Response.json({ error: { message: "Insufficient credits" } }, { status: 402 });
+      }
+      return Response.json({
+        answers: {
+          q1: { type: "noul", noul: 0.91 },
+          q2: { type: "box", coordinate: [10, 20, 100, 120], confidence: 0.88 },
+        },
+        usage: { input_tokens: 475, output_tokens: 74, cost: 0.00001995 },
+      });
+    }) as unknown as typeof fetch;
+
+    const payload = {
+      model: "typesafe/jev-1.14",
+      state: ["请判断学生作答", { type: "image_url", image_url: { url: "https://example.com/page1.jpg" } }],
+      questions: {
+        q1: { type: "noul", instructions: "是否正确" },
+      },
+    };
+    const res = await handleSystemOneProxy(
+      new Request("http://localhost/api/alpha/decisions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-or-test",
+          "ark-beta-systemone-api": "true",
+        },
+        body: JSON.stringify(payload),
+      }),
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("x-ai-proxy-upstream"), or2Id);
+    const json = (await res.json()) as { answers?: Record<string, unknown>; usage?: Record<string, unknown> };
+    assert.equal((json.answers?.q1 as { noul?: number })?.noul, 0.91);
+    assert.equal(json.usage?.input_tokens, 475);
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, "https://openrouter.ai/api/alpha/decisions");
+    assert.equal(calls[1].url, "https://openrouter.ai/api/alpha/decisions");
+    assert.equal(calls[0].hasArkBeta, false);
+    assert.equal(calls[1].hasArkBeta, false);
+    assert.equal(calls[0].xTitle, "ai-proxy");
+    assert.equal(calls[1].body.service_tier, undefined);
+    assert.deepEqual(calls[1].body.state, payload.state);
+    assert.ok(upState(or1Id).cooldownUntil > Date.now());
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+    clearCooldown(or1Id);
+    clearCooldown(or2Id);
+  }
+});
+
+await checkAsync("listUpstreamModels 对 OpenRouter 按端点/modality 自动附带 output_modalities 参数", async () => {
+  const urls: string[] = [];
+  const prevFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      urls.push(String(input));
+      return Response.json({ data: [{ id: "typesafe/jev-1.14" }, { id: "openai/gpt-5" }] });
+    }) as unknown as typeof fetch;
+
+    const upV1 = normalizeConfig({
+      upstreams: [up("or_m_v1", { baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-v1-x" })],
+    }).upstreams[0];
+    const upDec = normalizeConfig({
+      upstreams: [up("or_m_dec", { baseUrl: "https://openrouter.ai/api/alpha/decisions", apiKey: "sk-or-v1-x" })],
+    }).upstreams[0];
+
+    const rAll = await listUpstreamModels(upV1, { refresh: true });
+    assert.deepEqual(rAll.models, ["typesafe/jev-1.14", "openai/gpt-5"]);
+
+    await listUpstreamModels(upV1, { refresh: true, modality: "decisions" });
+    await listUpstreamModels(upDec, { refresh: true });
+
+    assert.deepEqual(urls, [
+      "https://openrouter.ai/api/v1/models?output_modalities=all",
+      "https://openrouter.ai/api/v1/models?output_modalities=decisions",
+      "https://openrouter.ai/api/v1/models?output_modalities=decisions",
+    ]);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});
+
+check("authHint 对 OpenRouter 401/403 给出专属提示", () => {
+  assert.match(authHint("https://openrouter.ai/api/v1", "sk-wrong-prefix", 401), /sk-or-/);
+  assert.match(authHint("https://openrouter.ai/api/alpha/decisions", "sk-or-v1-abc", 403), /OpenRouter API Key 鉴权失败/);
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，有失败" : ""}`);

@@ -318,6 +318,42 @@ export function isPayAsYouGoUpstream(up: Pick<Upstream, "quota" | "baseUrl" | "a
   return true;
 }
 
+/** 判断上游 baseUrl 是否指向 OpenRouter（含 openrouter.ai 域名或 /api/alpha/decisions 路径）。 */
+export function isOpenRouterBaseUrl(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) return false;
+  if (/\/api\/alpha\/decisions$/i.test(trimmed)) return true;
+  try {
+    const host = new URL(trimmed).hostname.toLowerCase();
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai");
+  } catch {
+    return false;
+  }
+}
+
+/** 判断上游是否仅配置为决策模型专用端点（/api/alpha/decisions 或 .../systemone）。 */
+export function isDecisionsOnlyBaseUrl(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  return /\/api\/alpha\/decisions$/i.test(trimmed) || /\/systemone$/i.test(trimmed);
+}
+
+/** 将 OpenRouter 各类 baseUrl 统一归算为 .../api/v1（供 /key 鉴权与 /models 拉取使用）。 */
+export function openRouterApiV1Base(baseUrl: string): string {
+  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (/\/api\/alpha\/decisions$/i.test(trimmed)) {
+    return trimmed.replace(/\/api\/alpha\/decisions$/i, "/api/v1");
+  }
+  if (/\/api\/v1\/systemone$/i.test(trimmed)) {
+    return trimmed.replace(/\/api\/v1\/systemone$/i, "/api/v1");
+  }
+  if (/\/api\/v1$/i.test(trimmed)) return trimmed;
+  if (/\/v1\/systemone$/i.test(trimmed)) {
+    return trimmed.replace(/\/v1\/systemone$/i, "/v1");
+  }
+  if (/\/v1$/i.test(trimmed)) return trimmed;
+  return `${trimmed}/api/v1`;
+}
+
 /** 判断当前本地时间是否处于 Flex 自动开启窗口内（[startTime, endTime)，支持跨午夜；起止相同或留空视为全天）。 */
 export function isFlexWindowActive(flex: FlexSettings, now = Date.now()): boolean {
   if (!flex.enabled) return false;

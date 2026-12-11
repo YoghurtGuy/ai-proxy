@@ -1,3 +1,5 @@
+import { isOpenRouterBaseUrl } from "./types";
+
 /**
  * 上游探测失败时，把「大概率填错了什么」翻译成一句能照着改的提示。
  *
@@ -10,6 +12,14 @@ export function authHint(baseUrl: string, apiKey: string, status: number): strin
 
   const key = apiKey.trim();
   const base = baseUrl.replace(/\/+$/, "");
+
+  if (isOpenRouterBaseUrl(base)) {
+    if (!key.startsWith("sk-or-")) {
+      return "OpenRouter API Key 通常以 sk-or- 开头，请确认填写的是 OpenRouter Key 而不是其他平台密钥。";
+    }
+    return "OpenRouter API Key 鉴权失败（401/403）：请确认 Key 未被禁用、未超额度上限，且账户状态正常。";
+  }
+
   const isPlanKey = key.startsWith("ark-");
   const atPlan = /\/api\/plan\/v3$/.test(base);
   const atCoding = /\/api\/coding\/v3$/.test(base);

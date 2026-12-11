@@ -17,6 +17,7 @@ import { getConfig } from "./store";
 import { prepareTraceBody, tapStream, usageFromJsonBody, type UsageTotals } from "./stream";
 import {
   isFlexWindowActive,
+  isOpenRouterBaseUrl,
   isPayAsYouGoUpstream,
   modelAllowed,
   resolveUpstreamModel,
@@ -203,7 +204,16 @@ function backoffMs(consecutiveFails: number, settings: Settings): number {
 
 /** 这些状态码说明「这个上游现在不行」，值得换一个再试。 */
 function shouldFailover(status: number): boolean {
-  return status === 401 || status === 403 || status === 404 || status === 408 || status === 409 || status === 429 || status >= 500;
+  return (
+    status === 401 ||
+    status === 402 ||
+    status === 403 ||
+    status === 404 ||
+    status === 408 ||
+    status === 409 ||
+    status === 429 ||
+    status >= 500
+  );
 }
 
 /** Flex 模式下遇到限流、过载、超时或不支持 service_tier 时，直接在同上游回退到常规模式重试。 */
@@ -217,10 +227,16 @@ function upstreamUrl(up: Upstream, path: string): string {
   return `${up.baseUrl.replace(/\/+$/, "")}${path}`;
 }
 
-/** 将配置的上游 baseUrl（常见为 .../api/v3 或 .../api/v1）解析为 System One 完整端点 URL。 */
+/** 将配置的上游 baseUrl（火山方舟 / OpenRouter / 通用兼容）解析为决策模型完整端点 URL。 */
 export function resolveSystemOneUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  if (/\/api\/alpha\/decisions$/i.test(trimmed)) return trimmed;
   if (/\/systemone$/i.test(trimmed)) return trimmed;
+  if (isOpenRouterBaseUrl(trimmed)) {
+    if (/\/api\/v1$/i.test(trimmed)) return trimmed.replace(/\/api\/v1$/i, "/api/alpha/decisions");
+    if (/\/v1$/i.test(trimmed)) return trimmed.replace(/\/v1$/i, "/api/alpha/decisions");
+    return `${trimmed}/api/alpha/decisions`;
+  }
   if (/\/v3$/i.test(trimmed)) return trimmed.replace(/\/v3$/i, "/v1/systemone");
   return `${trimmed}/systemone`;
 }
@@ -229,10 +245,15 @@ export function buildRequestHeaders(
   req: Request,
   up: Upstream,
   defaultHeaders?: Record<string, string>,
+  stripHeaders?: string[],
 ): Headers {
   const headers = new Headers();
+  const blocked = stripHeaders && stripHeaders.length > 0 ? new Set(stripHeaders.map((h) => h.toLowerCase())) : null;
   req.headers.forEach((value, name) => {
-    if (!HOP_BY_HOP.has(name.toLowerCase())) headers.set(name, value);
+    const lower = name.toLowerCase();
+    if (!HOP_BY_HOP.has(lower) && (!blocked || !blocked.has(lower))) {
+      headers.set(name, value);
+    }
   });
   if (defaultHeaders) {
     for (const [name, value] of Object.entries(defaultHeaders)) {
@@ -287,8 +308,10 @@ export interface ProxyOptions {
   requireModel?: boolean;
   /** 自定义上游 URL 解析函数（默认拼接 up.baseUrl + options.path） */
   resolveUrl?: (up: Upstream) => string;
-  /** 客户端未传时默认补齐的请求头 */
-  defaultHeaders?: Record<string, string>;
+  /** 客户端未传时默认补齐的请求头（支持按上游动态生成） */
+  defaultHeaders?: Record<string, string> | ((up: Upstream) => Record<string, string>);
+  /** 转发前需剥离的请求头名称（支持按上游动态生成） */
+  stripHeaders?: string[] | ((up: Upstream) => string[]);
   /** 是否允许自动注入 service_tier: "flex"（默认 true） */
   allowFlex?: boolean;
   /** 是否允许按流式响应处理（默认 true） */
@@ -594,11 +617,17 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         : (rawBody ?? "");
     const canAutoFlex =
       options.allowFlex !== false &&
+      !isOpenRouterBaseUrl(up.baseUrl) &&
       !up.quota &&
       up.flexEnabled &&
       isFlexWindowActive(settings.flex) &&
       hasBody &&
       canInjectFlex;
+
+    const resolvedDefaultHeaders =
+      typeof options.defaultHeaders === "function" ? options.defaultHeaders(up) : options.defaultHeaders;
+    const resolvedStripHeaders =
+      typeof options.stripHeaders === "function" ? options.stripHeaders(up) : options.stripHeaders;
 
     let sentBody: string | null = baseBody;
     let usedTier: "flex" | "default-fallback" | null = null;
@@ -609,7 +638,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
 
     if (canAutoFlex) {
       const flexBody = injectServiceTier(baseBody, "flex");
-      const flexHeaders = buildRequestHeaders(req, up, options.defaultHeaders);
+      const flexHeaders = buildRequestHeaders(req, up, resolvedDefaultHeaders, resolvedStripHeaders);
       if (settings.flex.maxWaitTimeoutMs > 0 && !flexHeaders.has("x-ark-max-wait-timeout-ms")) {
         flexHeaders.set("X-Ark-Max-Wait-Timeout-Ms", String(settings.flex.maxWaitTimeoutMs));
       }
@@ -660,7 +689,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         usedTier = "default-fallback";
       }
       sentBody = baseBody;
-      const headers = buildRequestHeaders(req, up, options.defaultHeaders);
+      const headers = buildRequestHeaders(req, up, resolvedDefaultHeaders, resolvedStripHeaders);
       try {
         upstreamRes = await fetch(url, {
           method: req.method,
@@ -700,6 +729,8 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       const fails = markFailure(up.id, upstreamRes.status);
       if (upstreamRes.status === 401 || upstreamRes.status === 403) {
         markCooldown(up.id, 60 * 60_000, `HTTP ${upstreamRes.status} 疑似密钥失效`);
+      } else if (upstreamRes.status === 402) {
+        markCooldown(up.id, 10 * 60_000, "HTTP 402 上游余额不足");
       } else if (upstreamRes.status === 429) {
         const isBurst = /RequestBurstTooFast|ServerOverloaded/i.test(text);
         markCooldown(
@@ -806,18 +837,25 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   return jsonError(httpStatus, lastError || "所有上游都失败了", errCode);
 }
 
-/** 火山方舟 System One API（beta）专用转发入口：仅调度按量付费上游，自动映射 /v3 -> /v1/systemone、补齐 beta 头并禁用 flex 与流式。 */
+/** 决策模型（火山方舟 System One / OpenRouter Decisions）专用转发入口：仅调度按量付费上游，自动匹配端点与请求头并禁用 flex 与流式。 */
 export function handleSystemOneProxy(req: Request): Promise<Response> {
   return handleProxy(req, {
     path: "/systemone",
     resolveUrl: (up) => resolveSystemOneUrl(up.baseUrl),
-    defaultHeaders: {
-      "ark-beta-systemone-api": "true",
-      "content-type": "application/json",
-    },
+    defaultHeaders: (up): Record<string, string> =>
+      isOpenRouterBaseUrl(up.baseUrl)
+        ? {
+            "content-type": "application/json",
+            "x-title": "ai-proxy",
+          }
+        : {
+            "ark-beta-systemone-api": "true",
+            "content-type": "application/json",
+          },
+    stripHeaders: (up) => (isOpenRouterBaseUrl(up.baseUrl) ? ["ark-beta-systemone-api"] : []),
     allowFlex: false,
     allowStream: false,
     filterUpstream: isPayAsYouGoUpstream,
-    noUpstreamMessage: "没有可用的按量付费上游（System One API 仅支持按量付费上游）",
+    noUpstreamMessage: "没有可用的按量付费上游（System One / Decisions API 仅支持按量付费上游）",
   });
 }

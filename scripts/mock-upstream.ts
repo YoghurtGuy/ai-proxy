@@ -24,7 +24,31 @@ const server = Bun.serve({
   async fetch(req) {
     const url = new URL(req.url);
 
+    if (url.pathname.endsWith("/api/v1/key")) {
+      return Response.json({
+        data: { label: "mock-openrouter-key", limit_remaining: 42.5, is_free_tier: false },
+      });
+    }
+
     if (url.pathname.endsWith("/models")) {
+      const modality = url.searchParams.get("output_modalities");
+      if (modality === "decisions") {
+        return Response.json({
+          object: "list",
+          data: [{ id: "typesafe/jev-1.14" }, { id: "typesafe/jev-1.13" }],
+        });
+      }
+      if (modality === "all") {
+        return Response.json({
+          object: "list",
+          data: [
+            { id: "mock-model" },
+            { id: "mock-stream" },
+            { id: "typesafe/jev-1.14" },
+            { id: "typesafe/jev-1.13" },
+          ],
+        });
+      }
       return Response.json({ object: "list", data: [{ id: "mock-model" }, { id: "mock-stream" }] });
     }
 
@@ -66,8 +90,9 @@ const server = Bun.serve({
       });
     }
 
-    if (url.pathname.endsWith("/systemone")) {
-      if (req.headers.get("ark-beta-systemone-api") !== "true") {
+    const isDecisions = url.pathname.endsWith("/alpha/decisions");
+    if (url.pathname.endsWith("/systemone") || isDecisions) {
+      if (!isDecisions && req.headers.get("ark-beta-systemone-api") !== "true") {
         return Response.json(
           { error: { message: "Missing header: ark-beta-systemone-api: true", type: "BadRequest", code: "MissingParameter" } },
           { status: 400 },
@@ -116,6 +141,8 @@ const server = Bun.serve({
             probabilities[String(idx)] = idx === list.length - 1 ? 0.85 : Number((0.15 / Math.max(1, list.length - 1)).toFixed(4));
           });
           answers[qid] = { type: "score", score: Math.max(0, list.length - 1) * 0.85, probabilities, legend, confidence: 0.85 };
+        } else if (q?.type === "box") {
+          answers[qid] = { type: "box", coordinate: [100, 120, 420, 360], confidence: 0.91 };
         } else {
           answers[qid] = { type: "noul", noul: 0.96 };
         }
@@ -123,7 +150,9 @@ const server = Bun.serve({
 
       return Response.json({
         answers,
-        usage: { input_tokens: 76, output_tokens: 0 },
+        usage: isDecisions
+          ? { input_tokens: 76, output_tokens: 0, cost: 0.00002 }
+          : { input_tokens: 76, output_tokens: 0 },
       });
     }
 

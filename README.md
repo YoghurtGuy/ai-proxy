@@ -28,12 +28,14 @@ curl http://localhost:3000/v1/chat/completions \
 
 Base URL 填 `http://<host>:3000/v1`，和 OpenAI 完全一致。
 
-同时支持火山方舟 **System One API（beta）**，提供两个兼容入口（任选其一即可）：
+同时支持火山方舟 **System One API（beta）** 与 **OpenRouter 决策模型（Decisions API）**，提供三个兼容入口：
 
 - `POST http://<host>:3000/v1/systemone`（复用 `http://<host>:3000/v1` 前缀）
-- `POST http://<host>:3000/api/v1/systemone`（与火山方舟原始路径一致，客户端只需替换域名）
+- `POST http://<host>:3000/api/v1/systemone`（与火山方舟 / TypeSafe SDK 原始路径一致）
+- `POST http://<host>:3000/api/alpha/decisions`（与 OpenRouter Decisions API 原始路径一致，如 `jev-result-judge`）
 
 ```bash
+# 火山方舟 System One
 curl http://localhost:3000/api/v1/systemone \
   -H "Authorization: Bearer sk-你创建的key" \
   -H "Content-Type: application/json" \
@@ -47,9 +49,23 @@ curl http://localhost:3000/api/v1/systemone \
       }
     }
   }'
+
+# OpenRouter 决策模型（如 typesafe/jev-1.14）
+curl http://localhost:3000/api/alpha/decisions \
+  -H "Authorization: Bearer sk-你创建的key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "typesafe/jev-1.14",
+    "state": ["判断这张图片里学生是否选中了选项 A"],
+    "questions": {
+      "is_a": { "type": "noul", "instructions": "是否选择了 A？" }
+    }
+  }'
 ```
 
-> 代理会自动补齐 `ark-beta-systemone-api: true` 请求头，**仅调度按量付费上游**（自动跳过 Agent Plan / Coding Plan 等套餐上游），并将 `/api/v3` 自动映射为 `/api/v1/systemone`（System One 不支持流式和 `service_tier: "flex"`，转发时会自动跳过 Flex 注入）。
+> - 代理**仅调度按量付费上游**（自动跳过 Agent Plan / Coding Plan 等套餐上游），并禁用流式与火山方舟 Flex 注入。
+> - 若命中火山方舟上游，会自动将 `/api/v3` 映射为 `/api/v1/systemone` 并补齐 `ark-beta-systemone-api: true`。
+> - 若命中 OpenRouter 上游（`https://openrouter.ai/api/v1` 或 `https://openrouter.ai/api/alpha/decisions`），会自动映射为 `/api/alpha/decisions`、剥离 `ark-beta-systemone-api` 并补齐 `X-Title`；在管理端「拉取模型」时会自动携带 `?output_modalities=all`（或点击「仅拉决策模型」带 `?output_modalities=decisions`），且支持 `HTTP 402` 余额不足自动换号。
 
 ---
 

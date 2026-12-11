@@ -21,7 +21,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { apiSend, useNow, useResource } from "@/lib/client";
 import { countdown, formatMs, formatNumber } from "@/lib/format";
-import type { QuotaSnapshot, Upstream } from "@/lib/types";
+import { isOpenRouterBaseUrl, type QuotaSnapshot, type Upstream } from "@/lib/types";
 
 interface UpstreamRow extends Upstream {
   runtime: {
@@ -120,6 +120,7 @@ function payloadOf(form: FormState) {
     .split(/[,，\s]+/)
     .map((s) => s.trim())
     .filter(Boolean);
+  const isOr = isOpenRouterBaseUrl(form.baseUrl);
   return {
     name: form.name.trim(),
     baseUrl: form.baseUrl.trim(),
@@ -129,16 +130,17 @@ function payloadOf(form: FormState) {
     priority: Number(form.priority) || 50,
     concurrency: Number(form.concurrency) || 8,
     enabled: form.enabled,
-    flexEnabled: form.quotaEnabled ? false : form.flexEnabled,
-    quota: form.quotaEnabled
-      ? {
-          provider: "volcengine-afp",
-          region: form.region.trim() || "cn-beijing",
-          accessKey: form.accessKey.trim(),
-          secretKey: form.secretKey.trim(),
-          minRemainingPct: Number(form.minRemainingPct) || 0,
-        }
-      : null,
+    flexEnabled: isOr || form.quotaEnabled ? false : form.flexEnabled,
+    quota:
+      !isOr && form.quotaEnabled
+        ? {
+            provider: "volcengine-afp",
+            region: form.region.trim() || "cn-beijing",
+            accessKey: form.accessKey.trim(),
+            secretKey: form.secretKey.trim(),
+            minRemainingPct: Number(form.minRemainingPct) || 0,
+          }
+        : null,
   };
 }
 
@@ -150,16 +152,29 @@ export default function UpstreamsPage() {
   const [busy, setBusy] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
 
-  const fetchModels = async () => {
+  const isOpenRouter = isOpenRouterBaseUrl(form.baseUrl);
+
+  const fetchModels = async (modality?: "all" | "decisions") => {
     setFetchingModels(true);
     try {
       const res = await apiSend<{
         result: { models: string[]; source: string; error?: string };
-      }>("/api/admin/actions", "POST", { action: "listModels", draft: payloadOf(form) });
+      }>("/api/admin/actions", "POST", {
+        action: "listModels",
+        draft: payloadOf(form),
+        ...(modality ? { modality } : {}),
+      });
       const { models, source, error } = res.result;
       if (models.length > 0) {
         set("modelsText", models.join(", "));
-        const label = source === "agent-plan" ? "Agent Plan 套餐" : source === "models-api" ? "/models" : "配置";
+        const label =
+          modality === "decisions"
+            ? "OpenRouter 决策模型"
+            : source === "agent-plan"
+              ? "Agent Plan 套餐"
+              : source === "models-api"
+                ? "/models"
+                : "配置";
         toast.success(`从${label}拉到 ${models.length} 个模型，已填入（记得保存）`);
       } else {
         toast.warning(error ? `没拉到模型：${error}` : "没拉到模型，保留原来的值");
@@ -443,6 +458,30 @@ export default function UpstreamsPage() {
                 placeholder="https://ark.cn-beijing.volces.com/api/v3"
                 required
               />
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  { label: "火山方舟", url: "https://ark.cn-beijing.volces.com/api/v3", or: false },
+                  { label: "火山 Agent Plan", url: "https://ark.cn-beijing.volces.com/api/plan/v3", or: false },
+                  { label: "OpenRouter", url: "https://openrouter.ai/api/v1", or: true },
+                  { label: "OpenRouter Decisions", url: "https://openrouter.ai/api/alpha/decisions", or: true },
+                ].map((preset) => (
+                  <Button
+                    key={preset.url}
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      set("baseUrl", preset.url);
+                      if (preset.or) {
+                        set("quotaEnabled", false);
+                        set("flexEnabled", false);
+                      }
+                    }}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -453,16 +492,29 @@ export default function UpstreamsPage() {
             <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between gap-2">
                 <Label htmlFor="up-models">模型（逗号分隔，* 表示全部）</Label>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  disabled={fetchingModels || !form.baseUrl || !form.apiKey}
-                  onClick={fetchModels}
-                >
-                  <RefreshCw className={`size-3 ${fetchingModels ? "animate-spin" : ""}`} />
-                  {fetchingModels ? "拉取中…" : "拉取模型"}
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  {isOpenRouter ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      disabled={fetchingModels || !form.baseUrl || !form.apiKey}
+                      onClick={() => fetchModels("decisions")}
+                    >
+                      仅拉决策模型
+                    </Button>
+                  ) : null}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    disabled={fetchingModels || !form.baseUrl || !form.apiKey}
+                    onClick={() => fetchModels()}
+                  >
+                    <RefreshCw className={`size-3 ${fetchingModels ? "animate-spin" : ""}`} />
+                    {fetchingModels ? "拉取中…" : "拉取模型"}
+                  </Button>
+                </div>
               </div>
               <Textarea
                 id="up-models"
@@ -519,24 +571,26 @@ export default function UpstreamsPage() {
               <Switch id="up-enabled" checked={form.enabled} onCheckedChange={(v) => set("enabled", v)} />
             </div>
 
-            <div className="flex items-center justify-between rounded-lg border p-3">
-              <div className="flex flex-col">
-                <Label htmlFor="up-quota">套餐额度查询（Agent Plan）</Label>
-                <span className="text-xs text-muted-foreground">
-                  需要 IAM AK/SK；按量计费上游请保持关闭
-                </span>
+            {!isOpenRouter ? (
+              <div className="flex items-center justify-between rounded-lg border p-3">
+                <div className="flex flex-col">
+                  <Label htmlFor="up-quota">套餐额度查询（Agent Plan）</Label>
+                  <span className="text-xs text-muted-foreground">
+                    需要 IAM AK/SK；按量计费上游请保持关闭
+                  </span>
+                </div>
+                <Switch
+                  id="up-quota"
+                  checked={form.quotaEnabled}
+                  onCheckedChange={(v) => {
+                    set("quotaEnabled", v);
+                    if (v) set("flexEnabled", false);
+                  }}
+                />
               </div>
-              <Switch
-                id="up-quota"
-                checked={form.quotaEnabled}
-                onCheckedChange={(v) => {
-                  set("quotaEnabled", v);
-                  if (v) set("flexEnabled", false);
-                }}
-              />
-            </div>
+            ) : null}
 
-            {!form.quotaEnabled ? (
+            {!isOpenRouter && !form.quotaEnabled ? (
               <div className="flex items-center justify-between rounded-lg border p-3">
                 <div className="flex flex-col">
                   <Label htmlFor="up-flex">开启低优模式（Flex）</Label>
@@ -552,7 +606,7 @@ export default function UpstreamsPage() {
               </div>
             ) : null}
 
-            {form.quotaEnabled ? (
+            {!isOpenRouter && form.quotaEnabled ? (
               <div className="flex flex-col gap-3 rounded-lg border p-3">
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="up-region">Region</Label>

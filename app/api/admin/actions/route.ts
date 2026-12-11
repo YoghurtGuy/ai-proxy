@@ -1,10 +1,10 @@
 import { adminHandler, readJson } from "@/lib/admin";
 import { resolveSystemOneUrl } from "@/lib/forward";
 import { authHint } from "@/lib/hints";
-import { listUpstreamModels } from "@/lib/models";
+import { listUpstreamModels, openRouterModelsUrl } from "@/lib/models";
 import { pruneRuntime } from "@/lib/scheduler";
 import { getConfig, reloadConfig } from "@/lib/store";
-import { normalizeUpstream, type Upstream } from "@/lib/types";
+import { isOpenRouterBaseUrl, normalizeUpstream, openRouterApiV1Base, type Upstream } from "@/lib/types";
 
 /**
  * 上游连通性探测。
@@ -19,6 +19,7 @@ async function testUpstream(baseUrl: string, apiKey: string) {
   const base = baseUrl.replace(/\/+$/, "");
   const key = apiKey.trim();
   const auth = { authorization: `Bearer ${key}` };
+  const isOpenRouter = isOpenRouterBaseUrl(base);
 
   const result = (fields: { ok: boolean; status: number; sample?: string[]; detail?: string }) => ({
     ok: fields.ok,
@@ -29,10 +30,57 @@ async function testUpstream(baseUrl: string, apiKey: string) {
     hint: fields.ok ? "" : authHint(base, key, fields.status),
   });
 
+  // OpenRouter 的 /models 不校验 key，先查 GET /api/v1/key 验证鉴权与额度
+  if (isOpenRouter) {
+    try {
+      const keyRes = await fetch(`${openRouterApiV1Base(base)}/key`, {
+        headers: auth,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const keyText = await keyRes.text();
+      if (keyRes.ok) {
+        let detail = "OpenRouter Key 鉴权通过";
+        try {
+          const parsed = JSON.parse(keyText) as {
+            data?: { label?: string; limit_remaining?: number | null };
+          };
+          const parts: string[] = [];
+          if (parsed.data?.label) parts.push(`名称 ${parsed.data.label}`);
+          if (typeof parsed.data?.limit_remaining === "number") {
+            parts.push(`剩余额度 $${parsed.data.limit_remaining.toFixed(4)}`);
+          }
+          if (parts.length > 0) detail = `OpenRouter Key 鉴权通过（${parts.join(" · ")}）`;
+        } catch {
+          // 忽略非预期 JSON
+        }
+        let sample: string[] = [];
+        try {
+          const mRes = await fetch(openRouterModelsUrl(base), {
+            headers: auth,
+            signal: AbortSignal.timeout(10_000),
+          });
+          if (mRes.ok) {
+            const mParsed = (await mRes.json()) as { data?: { id?: string }[] };
+            sample = (mParsed.data ?? []).map((m) => m.id).filter((x): x is string => Boolean(x)).slice(0, 5);
+          }
+        } catch {
+          // 模型列表拉取失败不影响 key 校验结果
+        }
+        return result({ ok: true, status: keyRes.status, sample, detail });
+      }
+      if (keyRes.status !== 404 && keyRes.status !== 405) {
+        return result({ ok: false, status: keyRes.status, detail: keyText.slice(0, 300) });
+      }
+    } catch (err) {
+      return result({ ok: false, status: 0, detail: (err as Error).message });
+    }
+  }
+
   // 第一步：/models
   let modelsStatus = 0;
   try {
-    const res = await fetch(`${base}/models`, { headers: auth, signal: AbortSignal.timeout(15_000) });
+    const modelsUrl = isOpenRouter ? openRouterModelsUrl(base) : `${base}/models`;
+    const res = await fetch(modelsUrl, { headers: auth, signal: AbortSignal.timeout(15_000) });
     modelsStatus = res.status;
     const text = await res.text();
     if (res.ok) {
@@ -75,7 +123,7 @@ async function testUpstream(baseUrl: string, apiKey: string) {
     return result({ ok: false, status: 0, detail: (err as Error).message });
   }
 
-  // 第三步：兜底探 System One 端点（适用于单独配置了 /api/v1 或 /api/v1/systemone 的上游）
+  // 第三步：兜底探 System One / Decisions 端点（适用于单独配置了 /api/v1/systemone 或 /api/alpha/decisions 的上游）
   try {
     const sysUrl = resolveSystemOneUrl(base);
     const res = await fetch(sysUrl, {
@@ -83,7 +131,7 @@ async function testUpstream(baseUrl: string, apiKey: string) {
       headers: {
         ...auth,
         "content-type": "application/json",
-        "ark-beta-systemone-api": "true",
+        ...(isOpenRouter ? {} : { "ark-beta-systemone-api": "true" }),
       },
       body: "{}",
       signal: AbortSignal.timeout(15_000),
@@ -130,7 +178,8 @@ export async function POST(req: Request): Promise<Response> {
         target = config.upstreams.find((u) => u.id === String(body.id ?? ""));
       }
       if (!target) return Response.json({ error: "上游不存在" }, { status: 404 });
-      return Response.json({ ok: true, result: await listUpstreamModels(target, { refresh: true }) });
+      const modality = body.modality === "decisions" || body.modality === "all" ? body.modality : undefined;
+      return Response.json({ ok: true, result: await listUpstreamModels(target, { refresh: true, modality }) });
     }
 
     return Response.json({ error: `未知操作: ${action}` }, { status: 400 });

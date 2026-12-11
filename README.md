@@ -49,7 +49,7 @@ curl http://localhost:3000/api/v1/systemone \
   }'
 ```
 
-> 代理会自动补齐 `ark-beta-systemone-api: true` 请求头，并将按量计费上游的 `/api/v3` 自动映射为 `/api/v1/systemone`（System One 不支持流式和 `service_tier: "flex"`，转发时会自动跳过 Flex 注入）。
+> 代理会自动补齐 `ark-beta-systemone-api: true` 请求头，**仅调度按量付费上游**（自动跳过 Agent Plan / Coding Plan 等套餐上游），并将 `/api/v3` 自动映射为 `/api/v1/systemone`（System One 不支持流式和 `service_tier: "flex"`，转发时会自动跳过 Flex 注入）。
 
 ---
 

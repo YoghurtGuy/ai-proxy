@@ -17,6 +17,7 @@ import { getConfig } from "./store";
 import { prepareTraceBody, tapStream, usageFromJsonBody, type UsageTotals } from "./stream";
 import {
   isFlexWindowActive,
+  isPayAsYouGoUpstream,
   modelAllowed,
   resolveUpstreamModel,
   type Config,
@@ -292,6 +293,10 @@ export interface ProxyOptions {
   allowFlex?: boolean;
   /** 是否允许按流式响应处理（默认 true） */
   allowStream?: boolean;
+  /** 可选的上游过滤条件（返回 false 的上游不参与本次调度） */
+  filterUpstream?: (up: Upstream) => boolean;
+  /** 无任何符合条件的上游时的自定义错误文案 */
+  noUpstreamMessage?: string;
 }
 
 interface RequestMeta {
@@ -525,7 +530,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   let flexFallbacks = 0;
 
   for (let attempt = 0; attempt < settings.maxAttempts; attempt++) {
-    let picked = selectAndAcquire(config, model, hash, excluded);
+    let picked = selectAndAcquire(config, model, hash, excluded, Date.now(), options.filterUpstream);
     if (
       !picked.up &&
       settings.traffic.enabled &&
@@ -540,7 +545,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
           if (remain <= 0 || settings.traffic.burstQueueMaxSize <= 0) break;
           const woken = await waitForUpstreamSlot(model, settings.traffic, req.signal, remain);
           if (!woken) break;
-          picked = selectAndAcquire(config, model, hash, excluded);
+          picked = selectAndAcquire(config, model, hash, excluded, Date.now(), options.filterUpstream);
         } else if (picked.reason === "all_slope_limited") {
           const remain = slopeDeadline - Date.now();
           if (remain <= 0 || settings.traffic.slopeQueueMaxSize <= 0) break;
@@ -548,7 +553,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
           const woken = await waitForSlopeSlot(model, delayMs, settings.traffic, req.signal, remain, slopeRequeue);
           if (!woken) break;
           slopeRequeue = true;
-          picked = selectAndAcquire(config, model, hash, excluded);
+          picked = selectAndAcquire(config, model, hash, excluded, Date.now(), options.filterUpstream);
         } else {
           break;
         }
@@ -565,7 +570,10 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       if (excluded.size > 0 && (picked.reason === "no_model" || picked.reason === "no_upstream")) {
         break;
       }
-      lastError = reasonMessage(picked.reason);
+      lastError =
+        picked.reason === "no_upstream" && options.noUpstreamMessage
+          ? options.noUpstreamMessage
+          : reasonMessage(picked.reason);
       if (picked.reason === "all_slope_limited") {
         lastStatus = 429;
         slopeRetryAfterSec = picked.retryAfterSec;
@@ -798,7 +806,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   return jsonError(httpStatus, lastError || "所有上游都失败了", errCode);
 }
 
-/** 火山方舟 System One API（beta）专用转发入口：自动映射 /v3 -> /v1/systemone、补齐 beta 头并禁用 flex 与流式。 */
+/** 火山方舟 System One API（beta）专用转发入口：仅调度按量付费上游，自动映射 /v3 -> /v1/systemone、补齐 beta 头并禁用 flex 与流式。 */
 export function handleSystemOneProxy(req: Request): Promise<Response> {
   return handleProxy(req, {
     path: "/systemone",
@@ -809,5 +817,7 @@ export function handleSystemOneProxy(req: Request): Promise<Response> {
     },
     allowFlex: false,
     allowStream: false,
+    filterUpstream: isPayAsYouGoUpstream,
+    noUpstreamMessage: "没有可用的按量付费上游（System One API 仅支持按量付费上游）",
   });
 }

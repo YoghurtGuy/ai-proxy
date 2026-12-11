@@ -549,11 +549,14 @@ export function selectAndAcquire(
   sessionHash: string,
   exclude: ReadonlySet<string> = new Set(),
   now = Date.now(),
+  filterUpstream?: (up: Upstream) => boolean,
 ): PickResult {
   const { weights, stickyTtlMin, traffic } = config.settings;
   const stickyUpId = stickyGet(sessionHash, stickyTtlMin, now);
 
-  const enabled = config.upstreams.filter((u) => u.enabled && !exclude.has(u.id));
+  const enabled = config.upstreams.filter(
+    (u) => u.enabled && !exclude.has(u.id) && (!filterUpstream || filterUpstream(u)),
+  );
   if (enabled.length === 0) {
     return { up: null, reason: config.upstreams.length === 0 ? "no_upstream" : "no_upstream" };
   }

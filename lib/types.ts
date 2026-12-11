@@ -309,6 +309,15 @@ export function resolveUpstreamModel(up: Pick<Upstream, "modelMap">, model: stri
   return up.modelMap?.[model] || model;
 }
 
+/** 判断上游是否为按量付费上游（排除配置了套餐额度 quota、Agent Plan / Coding Plan 入口或 ark- 套餐专属 key 的上游）。 */
+export function isPayAsYouGoUpstream(up: Pick<Upstream, "quota" | "baseUrl" | "apiKey">): boolean {
+  if (up.quota) return false;
+  const base = up.baseUrl.trim().replace(/\/+$/, "");
+  if (/\/api\/(plan|coding)(\/|$)/i.test(base)) return false;
+  if (up.apiKey.trim().startsWith("ark-")) return false;
+  return true;
+}
+
 /** 判断当前本地时间是否处于 Flex 自动开启窗口内（[startTime, endTime)，支持跨午夜；起止相同或留空视为全天）。 */
 export function isFlexWindowActive(flex: FlexSettings, now = Date.now()): boolean {
   if (!flex.enabled) return false;

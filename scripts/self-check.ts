@@ -48,6 +48,7 @@ import {
   canonicalModelName,
   findModelPricing,
   isFlexWindowActive,
+  isPayAsYouGoUpstream,
   mergeBuckets,
   normalizeConfig,
   resolveUpstreamModel,
@@ -1942,6 +1943,127 @@ check("authHint 对 /api/v1 与 /api/v1/systemone 错用 ark- key 给出提示",
     authHint("https://ark.cn-beijing.volces.com/api/v1/systemone", "ark-d6abcdef", 401),
     /套餐 key 在这里无效/,
   );
+});
+
+check("isPayAsYouGoUpstream 准确区分按量付费与套餐上游", () => {
+  assert.equal(
+    isPayAsYouGoUpstream({ quota: null, baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiKey: "sk-123" }),
+    true,
+  );
+  assert.equal(
+    isPayAsYouGoUpstream({
+      quota: { provider: "volcengine-afp", region: "cn-beijing", accessKey: "a", secretKey: "b", minRemainingPct: 5 },
+      baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+      apiKey: "sk-123",
+    }),
+    false,
+  );
+  assert.equal(
+    isPayAsYouGoUpstream({ quota: null, baseUrl: "https://ark.cn-beijing.volces.com/api/plan/v3", apiKey: "sk-123" }),
+    false,
+  );
+  assert.equal(
+    isPayAsYouGoUpstream({ quota: null, baseUrl: "https://ark.cn-beijing.volces.com/api/coding/v3", apiKey: "sk-123" }),
+    false,
+  );
+  assert.equal(
+    isPayAsYouGoUpstream({ quota: null, baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiKey: "ark-123" }),
+    false,
+  );
+});
+
+await checkAsync("handleSystemOneProxy 仅调度按量付费上游，跳过高优先级套餐上游并在无按量付费上游时拒绝", async () => {
+  const prevFetch = globalThis.fetch;
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+
+  const ts = Date.now();
+  const planId = `sys_plan_${ts}`;
+  const paygId = `sys_payg_${ts}`;
+  const calls: string[] = [];
+
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      calls.push(String(input));
+      return Response.json({
+        answers: { q1: { type: "noul", noul: 0.8 } },
+        usage: { input_tokens: 10, output_tokens: 0 },
+      });
+    }) as unknown as typeof fetch;
+
+    // 1. 高优套餐上游 + 低优按量付费上游：直接命中按量付费上游
+    storeObj.config = normalizeConfig({
+      settings: {
+        maxAttempts: 3,
+        trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+        traffic: { enabled: false },
+        flex: { enabled: false },
+      },
+      upstreams: [
+        up(planId, {
+          baseUrl: "https://ark.cn-beijing.volces.com/api/plan/v3",
+          apiKey: "ark-plan-secret",
+          priority: 10,
+          quota: { provider: "volcengine-afp", accessKey: "a", secretKey: "b", minRemainingPct: 5 },
+        }),
+        up(paygId, {
+          baseUrl: "https://payg.example.com/api/v3",
+          apiKey: "sk-payg-secret",
+          priority: 100,
+        }),
+      ],
+      keys: [{ id: "k_sys_payg", name: "sys-payg", key: "sk-sys-payg", enabled: true }],
+    });
+
+    const okRes = await handleSystemOneProxy(
+      new Request("http://localhost/v1/systemone", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-sys-payg" },
+        body: JSON.stringify({ model: "m", state: "hi", questions: { q1: { type: "noul" } } }),
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get("x-ai-proxy-upstream"), paygId);
+    assert.deepEqual(calls, ["https://payg.example.com/api/v1/systemone"]);
+
+    // 2. 仅存在套餐上游时，不请求上游直接返回错误提示
+    calls.length = 0;
+    storeObj.config = normalizeConfig({
+      settings: {
+        maxAttempts: 3,
+        trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+        traffic: { enabled: false },
+        flex: { enabled: false },
+      },
+      upstreams: [
+        up(planId, {
+          baseUrl: "https://ark.cn-beijing.volces.com/api/plan/v3",
+          apiKey: "ark-plan-secret",
+          priority: 10,
+        }),
+      ],
+      keys: [{ id: "k_sys_payg", name: "sys-payg", key: "sk-sys-payg", enabled: true }],
+    });
+
+    const rejectRes = await handleSystemOneProxy(
+      new Request("http://localhost/v1/systemone", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-sys-payg" },
+        body: JSON.stringify({ model: "m", state: "hi", questions: { q1: { type: "noul" } } }),
+      }),
+    );
+    assert.equal(rejectRes.status, 502);
+    const errJson = (await rejectRes.json()) as { error?: { message?: string } };
+    assert.match(errJson.error?.message ?? "", /按量付费/);
+    assert.equal(calls.length, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+    clearCooldown(planId);
+    clearCooldown(paygId);
+  }
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，有失败" : ""}`);

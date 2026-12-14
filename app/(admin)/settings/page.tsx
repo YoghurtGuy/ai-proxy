@@ -402,7 +402,7 @@ export default function SettingsPage() {
           <div className="flex items-center justify-between gap-4">
             <div>
               <CardTitle>请求正文记录（Debug）</CardTitle>
-              <CardDescription>仅在配置 MYSQL_URL 时生效，异步压缩存储输入与输出供请求日志详情查看</CardDescription>
+              <CardDescription>异步 gzip 压缩归档到本地数据目录（bodies/），不写入 MySQL 且不自动删除</CardDescription>
             </div>
             <div className="flex items-center gap-2">
               <Label htmlFor="trace-enabled">记录正文</Label>

@@ -1,5 +1,6 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
+import { enqueueBodyWrite, parseLogIdTs, type TraceBodyInput } from "./body-store";
 import {
   enqueueMysqlLog,
   generateLogId,
@@ -8,7 +9,6 @@ import {
   loadMysqlUsage,
   loadMysqlUsageForDay,
   upsertMysqlUsageBuckets,
-  type TraceBodyInput,
 } from "./mysql";
 import { LOG_DIR, USAGE_PATH, enqueue, writeJsonAtomic } from "./store";
 import { compareLogRows, matchesLogFilter, type LogQueryOptions } from "./log-query";
@@ -197,8 +197,11 @@ export async function flushLogs(): Promise<void> {
 
 /** 记一条请求。同步更新内存，落盘异步。 */
 export function recordRequest(line: RequestLogLine, body?: TraceBodyInput | null): void {
-  line.id ??= generateLogId(line.ts);
-  if (body) line.hasBody = true;
+  const logId = line.id ?? generateLogId(line.ts);
+  line.id = logId;
+  if (body) {
+    line.hasBody = enqueueBodyWrite(logId, line.ts, body);
+  }
 
   const day = localDateKey(new Date(line.ts));
   const dims = ["total", `upstream:${line.upId}`, `key:${line.keyId}`, `model:${line.model}`];
@@ -224,7 +227,7 @@ export function recordRequest(line: RequestLogLine, body?: TraceBodyInput | null
 
   scheduleFlush();
   if (isMysqlConfigured()) {
-    enqueueMysqlLog(line, body);
+    enqueueMysqlLog(line);
   } else {
     state.pendingLines.push(JSON.stringify(line) + "\n");
     if (state.pendingLines.length >= 200) void flushLogs();
@@ -395,6 +398,60 @@ export async function readLogs(options: LogQueryOptions = {}, logDir = LOG_DIR):
 
   matched.sort((a, b) => compareLogRows(a, b, sortBy === "cost" ? "ts" : sortBy, sortBy === "cost" ? "desc" : sortDir));
   return matched.slice(offset, offset + limit);
+}
+
+/** 按 logId 从内存缓冲与本地 JSONL 文件中查找单条请求元数据。 */
+export async function getLocalLogById(id: string, logDir = LOG_DIR): Promise<RequestLogLine | null> {
+  for (let i = state.pendingLines.length - 1; i >= 0; i--) {
+    const raw = state.pendingLines[i].trim();
+    if (!raw) continue;
+    try {
+      const parsed = JSON.parse(raw) as RequestLogLine;
+      if (parsed.id === id) return parsed;
+    } catch {
+      continue;
+    }
+  }
+
+  let candidateFiles: string[] = [];
+  const ts = parseLogIdTs(id);
+  if (ts !== null) {
+    const seen = new Set<string>();
+    for (const offsetMs of [0, -86_400_000, 86_400_000]) {
+      const name = `${localDateKey(new Date(ts + offsetMs))}.jsonl`;
+      if (!seen.has(name)) {
+        seen.add(name);
+        candidateFiles.push(name);
+      }
+    }
+  } else {
+    let names: string[];
+    try {
+      names = await fs.readdir(logDir);
+    } catch {
+      return null;
+    }
+    candidateFiles = names
+      .filter((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name))
+      .sort((a, b) => b.localeCompare(a))
+      .slice(0, 30);
+  }
+
+  for (const name of candidateFiles) {
+    const lines = await readJsonlLines(path.join(logDir, name));
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const raw = lines[i].trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as RequestLogLine;
+        if (parsed.id === id) return parsed;
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return null;
 }
 
 /** 删掉超过保留期的明细文件。启动时和每日跑一次。 */

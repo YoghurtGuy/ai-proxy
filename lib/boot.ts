@@ -1,3 +1,4 @@
+import { flushBodyWrites } from "./body-store";
 import { fetchVolcengineQuota } from "./quota/volcengine";
 import { cleanupMysqlLogs, flushMysqlLogs, initMysql, isMysqlConfigured } from "./mysql";
 import { pruneRuntime, setQuota } from "./scheduler";
@@ -33,7 +34,13 @@ export async function bootstrap(): Promise<void> {
   await loadUsage();
   const mysqlReady = await initMysql();
   const removed = await cleanupOldLogs(config.settings.logRetentionDays);
-  const removedMysql = mysqlReady ? await cleanupMysqlLogs(config.settings.logRetentionDays) : 0;
+  if (mysqlReady) {
+    void cleanupMysqlLogs(config.settings.logRetentionDays)
+      .then((n) => {
+        if (n > 0) console.log(`[mysql] 后台清理了 ${n} 条过期请求日志`);
+      })
+      .catch((err) => console.warn("[mysql] 过期日志清理失败:", (err as Error).message));
+  }
 
   void pollQuotas().catch((err) => console.error("[quota] 首次轮询失败:", (err as Error).message));
 
@@ -59,7 +66,7 @@ export async function bootstrap(): Promise<void> {
 
   console.log(
     `[ai-proxy] 配置加载完成：${config.upstreams.length} 个上游 / ${config.keys.length} 个下游 key` +
-      `，${mysqlReady ? "存储 MySQL" : `数据目录 ${DATA_DIR}`}${removed + removedMysql ? `，清理了 ${removed + removedMysql} 条过期日志` : ""}`,
+      `，${mysqlReady ? "存储 MySQL" : `数据目录 ${DATA_DIR}`}${removed ? `，清理了 ${removed} 个过期日志文件` : ""}`,
   );
   if (!config.upstreams.some((u) => u.quota?.accessKey)) {
     console.log("[ai-proxy] 没有上游配置套餐额度查询，按量计费上游不需要额度轮询");
@@ -70,6 +77,7 @@ export async function bootstrap(): Promise<void> {
 
   const shutdown = () => {
     void (async () => {
+      await flushBodyWrites();
       await flushMysqlLogs();
       await flushLogs();
       await flushUsage();

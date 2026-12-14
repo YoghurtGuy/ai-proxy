@@ -11,7 +11,7 @@ import {
   waitForSlopeSlot,
   waitForUpstreamSlot,
 } from "./scheduler";
-import { isMysqlConfigured, type TraceBodyInput } from "./mysql";
+import type { TraceBodyInput } from "./body-store";
 import { recordRequest, usedToday } from "./stats";
 import { getConfig } from "./store";
 import { prepareTraceBody, tapStream, usageFromJsonBody, type UsageTotals } from "./stream";
@@ -513,7 +513,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     }
   };
 
-  const traceEnabled = settings.trace.enabled && isMysqlConfigured();
+  const traceEnabled = settings.trace.enabled;
   const maxBodyBytes = settings.trace.maxBodyKb * 1024;
   const redactBase64 = settings.trace.redactBase64;
 

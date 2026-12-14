@@ -11,9 +11,18 @@ import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
+import {
+  bodyFilePath,
+  enqueueBodyWrite,
+  flushBodyWrites,
+  MAX_BODY_QUEUE_BYTES,
+  parseLogIdTs,
+  readBodyFile,
+} from "../lib/body-store";
 import { lineScanner, prepareTraceBody, usageFromJsonBody } from "../lib/stream";
 import { compareLogRows, matchesLogFilter } from "../lib/log-query";
-import { readLogs } from "../lib/stats";
+import { getLocalLogById, localDateKey, readLogs } from "../lib/stats";
 import { generateLogId } from "../lib/mysql";
 import {
   buildRequestHeaders,
@@ -2267,6 +2276,90 @@ await checkAsync("listUpstreamModels 对 OpenRouter 按端点/modality 自动附
 check("authHint 对 OpenRouter 401/403 给出专属提示", () => {
   assert.match(authHint("https://openrouter.ai/api/v1", "sk-wrong-prefix", 401), /sk-or-/);
   assert.match(authHint("https://openrouter.ai/api/alpha/decisions", "sk-or-v1-abc", 403), /OpenRouter API Key 鉴权失败/);
+});
+
+// ---------------------------------------------------------------------------
+// body-store 文件归档与本地日志 ID 检索
+// ---------------------------------------------------------------------------
+
+await checkAsync("bodyFilePath 按 YYYY-MM-DD/HH 组织路径并防御路径穿越", async () => {
+  const ts = new Date(2026, 11, 14, 9, 30, 0).getTime();
+  const id = generateLogId(ts);
+  assert.equal(parseLogIdTs(id), ts);
+
+  const p = bodyFilePath(id, undefined, "/tmp/bodies");
+  assert.equal(p, path.join("/tmp/bodies", "2026-12-14", "09", `${id}.json.gz`));
+  assert.equal(bodyFilePath("../a", ts, "/tmp/bodies"), null);
+  assert.equal(bodyFilePath("a/b", ts, "/tmp/bodies"), null);
+  assert.equal(bodyFilePath("", ts, "/tmp/bodies"), null);
+  assert.equal(bodyFilePath("short-id", undefined, "/tmp/bodies"), null);
+});
+
+await checkAsync("enqueueBodyWrite 内存直读、异步 gzip 落盘与背压丢弃", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ai-proxy-bodies-"));
+  try {
+    const ts = new Date(2026, 11, 14, 17, 5, 0).getTime();
+    const id = generateLogId(ts);
+    const payload = { req: '{"model":"gpt-5","messages":[{"role":"user","content":"你好"}]}', resp: "世界", truncated: true };
+
+    assert.equal(enqueueBodyWrite(id, ts, payload, tmpDir), true);
+
+    // 落盘前应可从内存缓存立即读到
+    const immediate = await readBodyFile(id, ts, tmpDir);
+    assert.deepEqual(immediate, payload);
+
+    await flushBodyWrites();
+
+    const expectedPath = bodyFilePath(id, ts, tmpDir);
+    assert.ok(expectedPath);
+    const gzBytes = await fs.readFile(expectedPath);
+    const unzipped = JSON.parse(gunzipSync(gzBytes).toString("utf8")) as typeof payload;
+    assert.deepEqual(unzipped, payload);
+
+    // 落盘后不传 ts 也可通过 logId 时间戳定位从磁盘读取
+    const fromDisk = await readBodyFile(id, undefined, tmpDir);
+    assert.deepEqual(fromDisk, payload);
+
+    // 超过 MAX_BODY_QUEUE_BYTES 时触发背压丢弃
+    const huge = "x".repeat(MAX_BODY_QUEUE_BYTES + 1024);
+    const hugeId = generateLogId(ts + 1);
+    assert.equal(enqueueBodyWrite(hugeId, ts + 1, { req: huge, resp: "", truncated: true }, tmpDir), false);
+    assert.equal(await readBodyFile(hugeId, ts + 1, tmpDir), null);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await checkAsync("getLocalLogById 能从按天 JSONL 文件精确检索日志", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ai-proxy-local-logs-"));
+  try {
+    const ts = Date.now();
+    const id = generateLogId(ts);
+    const dayFile = path.join(tmpDir, `${localDateKey(new Date(ts))}.jsonl`);
+    const sample = {
+      id,
+      ts,
+      keyId: "k1",
+      upId: "u1",
+      model: "gpt-5",
+      status: 200,
+      stream: false,
+      pt: 10,
+      ct: 5,
+      ttftMs: 0,
+      ms: 120,
+      retries: 0,
+      err: null,
+      hasBody: true,
+    };
+    await fs.writeFile(dayFile, JSON.stringify(sample) + "\n", "utf8");
+
+    const found = await getLocalLogById(id, tmpDir);
+    assert.deepEqual(found, sample);
+    assert.equal(await getLocalLogById(generateLogId(ts - 1000), tmpDir), null);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，有失败" : ""}`);

@@ -18,6 +18,7 @@ export const DATA_DIR = process.env.DATA_DIR
 export const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 export const USAGE_PATH = path.join(DATA_DIR, "usage.json");
 export const LOG_DIR = path.join(DATA_DIR, "logs");
+export { BODY_DIR } from "./body-store";
 
 type StoreState = {
   config: Config | null;

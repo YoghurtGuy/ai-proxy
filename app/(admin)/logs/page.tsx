@@ -708,8 +708,8 @@ export default function LogsPage() {
           <h1 className="font-heading text-xl font-semibold">请求日志</h1>
           <p className="text-sm text-muted-foreground">
             {data?.mysqlEnabled
-              ? "已启用 MySQL 日志存储，点击带「查看」标识的请求行可查看压缩归档的输入与输出正文。"
-              : "当前未启用 MySQL，仅记录本地元数据（模型、状态、token、延迟）。配置 MYSQL_URL 后可查看输入输出正文。"}
+              ? "已启用 MySQL 元数据索引，请求与响应正文按日期小时压缩归档在本地文件（永不自动删除），点击带「查看」标识的请求行可查看详情。"
+              : "当前使用本地 JSONL 元数据日志，开启正文记录后请求与响应正文同样按日期小时压缩归档在本地文件（永不自动删除）。"}
           </p>
         </div>
         <div className="flex items-center gap-2">

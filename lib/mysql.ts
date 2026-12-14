@@ -1,24 +1,18 @@
 import crypto from "node:crypto";
-import { promisify } from "node:util";
-import { gunzipSync, gzip } from "node:zlib";
+import { gunzipSync } from "node:zlib";
 import mysql, { type Pool, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
+import { readBodyFile } from "./body-store";
 import type { Bucket, Config, RequestLogLine } from "./types";
 import type { LogQueryOptions, LogSortField } from "./log-query";
 
-const gzipAsync = promisify(gzip);
+export type { TraceBodyInput } from "./body-store";
 
 /**
  * 异步批量写入 MySQL：
  * - 转发链路零阻塞：只入内存缓冲队列，按条数 / 字节 / 定时批量刷盘。
- * - 冷热分表：request_logs 存轻量化元数据；request_bodies 存 gzip 压缩后的输入输出正文。
- * - 背压保护：队列超过 MAX_QUEUE_BYTES 时优先丢弃正文，绝不拖垮主进程内存。
+ * - 冷热分离：request_logs 存轻量化元数据；请求/响应正文由 body-store 异步写本地压缩文件。
+ * - 兼容读取：查询正文详情时优先读本地文件，读不到时只读回查旧版 request_bodies 表。
  */
-
-export interface TraceBodyInput {
-  req: string;
-  resp: string;
-  truncated: boolean;
-}
 
 export interface LogDetail {
   log: RequestLogLine;
@@ -29,7 +23,6 @@ export interface LogDetail {
 
 interface QueuedEntry {
   line: RequestLogLine;
-  body: TraceBodyInput | null;
   bytes: number;
 }
 
@@ -37,6 +30,7 @@ interface MysqlState {
   pool: Pool | null;
   ready: boolean;
   initPromise: Promise<boolean> | null;
+  legacyBodiesTableMissing: boolean;
   queue: QueuedEntry[];
   queueBytes: number;
   flushTimer: ReturnType<typeof setTimeout> | null;
@@ -54,6 +48,7 @@ const state: MysqlState = (g.__aiProxyMysql ??= {
   pool: null,
   ready: false,
   initPromise: null,
+  legacyBodiesTableMissing: false,
   queue: [],
   queueBytes: 0,
   flushTimer: null,
@@ -95,16 +90,6 @@ CREATE TABLE IF NOT EXISTS request_logs (
   INDEX idx_key_ts (key_id, ts DESC),
   INDEX idx_up_ts (up_id, ts DESC),
   INDEX idx_model_ts (model, ts DESC)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
-
-const CREATE_BODIES_SQL = `
-CREATE TABLE IF NOT EXISTS request_bodies (
-  log_id    CHAR(26) PRIMARY KEY,
-  ts        BIGINT NOT NULL,
-  req_gz    MEDIUMBLOB NULL,
-  resp_gz   MEDIUMBLOB NULL,
-  truncated TINYINT(1) NOT NULL DEFAULT 0,
-  INDEX idx_ts (ts)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
 
 const CREATE_CONFIG_SQL = `
@@ -165,6 +150,7 @@ export async function initMysql(): Promise<boolean> {
           enableKeepAlive: true,
         });
       state.pool = pool;
+      state.legacyBodiesTableMissing = false;
       try {
         await pool.query(CREATE_LOGS_SQL);
       } catch (err) {
@@ -176,7 +162,6 @@ export async function initMysql(): Promise<boolean> {
           throw err;
         }
       }
-      await pool.query(CREATE_BODIES_SQL);
       await pool.query(CREATE_CONFIG_SQL);
       await pool.query(CREATE_USAGE_SQL);
       state.ready = true;
@@ -318,20 +303,12 @@ function scheduleFlush(): void {
   state.flushTimer.unref?.();
 }
 
-export function enqueueMysqlLog(line: RequestLogLine, body?: TraceBodyInput | null): void {
+export function enqueueMysqlLog(line: RequestLogLine): void {
   if (!isMysqlConfigured()) return;
 
-  let entryBody = body ?? null;
-  let bytes =
-    META_ESTIMATE_BYTES +
-    (entryBody ? Buffer.byteLength(entryBody.req, "utf8") + Buffer.byteLength(entryBody.resp, "utf8") : 0);
+  const bytes = META_ESTIMATE_BYTES;
 
   if (state.queueBytes + bytes > MAX_QUEUE_BYTES) {
-    // 队列接近上限时先丢弃新记录的正文，保住轻量元数据和主进程内存
-    if (entryBody) {
-      entryBody = null;
-      bytes = META_ESTIMATE_BYTES;
-    }
     while (state.queue.length > 0 && state.queueBytes + bytes > MAX_QUEUE_BYTES) {
       const dropped = state.queue.shift()!;
       state.queueBytes = Math.max(0, state.queueBytes - dropped.bytes);
@@ -341,10 +318,10 @@ export function enqueueMysqlLog(line: RequestLogLine, body?: TraceBodyInput | nu
   const normalizedLine: RequestLogLine = {
     ...line,
     id: line.id ?? generateLogId(line.ts),
-    hasBody: Boolean(entryBody),
+    hasBody: Boolean(line.hasBody),
   };
 
-  state.queue.push({ line: normalizedLine, body: entryBody, bytes });
+  state.queue.push({ line: normalizedLine, bytes });
   state.queueBytes += bytes;
 
   if (state.queue.length >= FLUSH_ITEMS || state.queueBytes >= FLUSH_BYTES) {
@@ -380,7 +357,7 @@ async function flushOnce(): Promise<void> {
     }
     state.queueBytes = Math.max(0, state.queueBytes - batchBytes);
 
-    const logRows = batch.map(({ line, body }) => [
+    const logRows = batch.map(({ line }) => [
       line.id ?? generateLogId(line.ts),
       line.ts,
       line.keyId.slice(0, 64),
@@ -395,32 +372,14 @@ async function flushOnce(): Promise<void> {
       line.ms,
       Math.min(127, Math.max(0, line.retries)),
       line.err ? line.err.slice(0, 512) : null,
-      body ? 1 : 0,
+      line.hasBody ? 1 : 0,
     ]);
-
-    const bodyRows: unknown[][] = [];
-    for (let i = 0; i < batch.length; i++) {
-      const item = batch[i];
-      if (!item.body) continue;
-      const logId = logRows[i][0] as string;
-      const truncated = item.body.truncated ? 1 : 0;
-      const reqGz = item.body.req ? await gzipAsync(Buffer.from(item.body.req, "utf8")) : null;
-      const respGz = item.body.resp ? await gzipAsync(Buffer.from(item.body.resp, "utf8")) : null;
-      item.body = null;
-      bodyRows.push([logId, item.line.ts, reqGz, respGz, truncated]);
-    }
 
     try {
       await state.pool.query(
         "INSERT INTO request_logs (id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body) VALUES ?",
         [logRows],
       );
-      if (bodyRows.length > 0) {
-        await state.pool.query(
-          "INSERT INTO request_bodies (log_id, ts, req_gz, resp_gz, truncated) VALUES ?",
-          [bodyRows],
-        );
-      }
     } catch (err) {
       console.error("[mysql] 批量写入日志失败:", (err as Error).message);
     }
@@ -600,6 +559,10 @@ function unzipField(raw: Buffer | Uint8Array | null): string | null {
   }
 }
 
+const CLEANUP_BATCH_SIZE = 500;
+const CLEANUP_MAX_ROUNDS = 100;
+const CLEANUP_SLEEP_MS = 200;
+
 export async function getMysqlLogBody(id: string): Promise<LogDetail | null> {
   const ok = await initMysql();
   if (!ok || !state.pool) return null;
@@ -610,14 +573,37 @@ export async function getMysqlLogBody(id: string): Promise<LogDetail | null> {
   );
   if (logRows.length === 0) return null;
 
-  const [bodyRows] = await state.pool.query<BodyRow[]>(
-    "SELECT req_gz, resp_gz, truncated FROM request_bodies WHERE log_id = ? LIMIT 1",
-    [id],
-  );
+  const log = rowToLog(logRows[0]);
+  const fileBody = await readBodyFile(log.id ?? id, log.ts);
+  if (fileBody) {
+    return {
+      log,
+      req: fileBody.req,
+      resp: fileBody.resp,
+      truncated: fileBody.truncated,
+    };
+  }
 
-  const bodyRow = bodyRows[0];
+  let bodyRow: BodyRow | undefined;
+  if (log.hasBody && !state.legacyBodiesTableMissing) {
+    try {
+      const [bodyRows] = await state.pool.query<BodyRow[]>(
+        "SELECT req_gz, resp_gz, truncated FROM request_bodies WHERE log_id = ? LIMIT 1",
+        [id],
+      );
+      bodyRow = bodyRows[0];
+    } catch (err) {
+      const dbErr = err as { code?: string; errno?: number; message?: string };
+      if (dbErr.code === "ER_NO_SUCH_TABLE" || dbErr.errno === 1146) {
+        state.legacyBodiesTableMissing = true;
+      } else {
+        console.warn("[mysql] 读取旧正文表失败:", dbErr.message ?? String(err));
+      }
+    }
+  }
+
   return {
-    log: rowToLog(logRows[0]),
+    log,
     req: bodyRow ? unzipField(bodyRow.req_gz) : null,
     resp: bodyRow ? unzipField(bodyRow.resp_gz) : null,
     truncated: bodyRow ? Boolean(bodyRow.truncated) : false,
@@ -631,16 +617,15 @@ export async function cleanupMysqlLogs(retentionDays: number, now = Date.now()):
   const cutoff = now - retentionDays * 86_400_000;
   let removed = 0;
 
-  for (const table of ["request_bodies", "request_logs"] as const) {
-    for (let round = 0; round < 50; round++) {
-      const [res] = await state.pool.query<ResultSetHeader>(
-        `DELETE FROM ${table} WHERE ts < ? LIMIT 2000`,
-        [cutoff],
-      );
-      const affected = res.affectedRows ?? 0;
-      if (table === "request_logs") removed += affected;
-      if (affected < 2000) break;
-    }
+  for (let round = 0; round < CLEANUP_MAX_ROUNDS; round++) {
+    const [res] = await state.pool.query<ResultSetHeader>(
+      "DELETE FROM request_logs WHERE ts < ? LIMIT ?",
+      [cutoff, CLEANUP_BATCH_SIZE],
+    );
+    const affected = res.affectedRows ?? 0;
+    removed += affected;
+    if (affected < CLEANUP_BATCH_SIZE) break;
+    await new Promise((resolve) => setTimeout(resolve, CLEANUP_SLEEP_MS));
   }
   return removed;
 }

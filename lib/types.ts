@@ -38,7 +38,7 @@ export interface TrafficSettings {
 }
 
 export interface TraceSettings {
-  /** 是否记录请求输入与模型输出正文（配置 MYSQL_URL 时落库） */
+  /** 是否记录请求输入与模型输出正文（异步压缩归档到本地 bodies 目录，不自动删除） */
   enabled: boolean;
   /** 单条输入或输出正文最大保留大小（KB） */
   maxBodyKb: number;

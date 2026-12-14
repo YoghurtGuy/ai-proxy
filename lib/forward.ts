@@ -12,9 +12,17 @@ import {
   waitForUpstreamSlot,
 } from "./scheduler";
 import type { TraceBodyInput } from "./body-store";
+import { generateLogId } from "./mysql";
 import { recordRequest, usedToday } from "./stats";
 import { getConfig } from "./store";
 import { prepareTraceBody, tapStream, usageFromJsonBody, type UsageTotals } from "./stream";
+import {
+  isOtlpTracingEnabled,
+  parseTraceparent,
+  SpanKind,
+  startSpan,
+  type ActiveSpan,
+} from "./telemetry";
 import {
   isFlexWindowActive,
   isOpenRouterBaseUrl,
@@ -48,6 +56,8 @@ const HOP_BY_HOP = new Set([
   "trailer",
   "expect",
   "proxy-connection",
+  "traceparent",
+  "tracestate",
 ]);
 
 const LOCAL_FETCH_ERROR_CODES = new Set([
@@ -270,6 +280,7 @@ function responseHeaders(
   serviceTier?: "flex" | "default-fallback" | null,
   upstreamModel?: string,
   requestedModel?: string,
+  logId?: string,
 ): Headers {
   const headers = new Headers();
   const contentType = upstreamRes.headers.get("content-type");
@@ -277,6 +288,7 @@ function responseHeaders(
   headers.set("cache-control", "no-cache, no-transform");
   headers.set("x-accel-buffering", "no");
   headers.set("x-ai-proxy-upstream", up.id);
+  if (logId) headers.set("x-ai-proxy-log-id", logId);
   if (serviceTier) headers.set("x-ai-proxy-service-tier", serviceTier);
   if (upstreamModel && requestedModel && upstreamModel !== requestedModel) {
     headers.set("x-ai-proxy-upstream-model", upstreamModel);
@@ -450,60 +462,88 @@ function buildTraceBody(
 }
 
 export async function handleProxy(req: Request, options: ProxyOptions): Promise<Response> {
+  const traceCtx = parseTraceparent(req.headers.get("traceparent"));
+  const serverSpan: ActiveSpan | null =
+    traceCtx && traceCtx.sampled && isOtlpTracingEnabled()
+      ? startSpan(traceCtx.traceId, traceCtx.parentSpanId, `${req.method} ${options.path}`, SpanKind.SERVER, {
+          "http.method": req.method,
+          "http.route": options.path,
+        })
+      : null;
+
+  const earlyError = (status: number, message: string, code = "proxy_error", extra?: Record<string, string>): Response => {
+    if (serverSpan) {
+      serverSpan.setAttr("http.status_code", status);
+      serverSpan.setAttr("ai_proxy.error_code", code);
+      serverSpan.setError(message);
+      serverSpan.end();
+    }
+    return jsonError(status, message, code, extra);
+  };
+
   const config = await getConfig();
   const settings = config.settings;
 
   const presented = extractKey(req);
-  if (!presented) return jsonError(401, "缺少 API key，请用 Authorization: Bearer <key>", "missing_api_key");
+  if (!presented) return earlyError(401, "缺少 API key，请用 Authorization: Bearer <key>", "missing_api_key");
 
   const key = findKey(config, presented);
-  if (!key) return jsonError(401, "API key 无效", "invalid_api_key");
-  if (!key.enabled) return jsonError(403, "该 API key 已被停用", "key_disabled");
+  if (!key) return earlyError(401, "API key 无效", "invalid_api_key");
+  if (!key.enabled) return earlyError(403, "该 API key 已被停用", "key_disabled");
   if (key.limits.expiresAt) {
     const exp = Date.parse(key.limits.expiresAt);
-    if (Number.isFinite(exp) && exp <= Date.now()) return jsonError(403, "该 API key 已过期", "key_expired");
+    if (Number.isFinite(exp) && exp <= Date.now()) return earlyError(403, "该 API key 已过期", "key_expired");
   }
 
   let rawBody: string | null = req.method === "GET" || req.method === "HEAD" ? "" : await req.text();
   const meta = extractRequestMeta(rawBody, key.id);
   if (!meta) {
-    return jsonError(400, "请求体不是合法 JSON", "invalid_body");
+    return earlyError(400, "请求体不是合法 JSON", "invalid_body");
   }
 
   const { model, stream: metaStream, hash, canInjectFlex } = meta;
   const streamRequested = options.allowStream === false ? false : metaStream;
 
   if (options.requireModel !== false && !model) {
-    return jsonError(400, "请求体缺少 model 字段", "missing_model");
+    return earlyError(400, "请求体缺少 model 字段", "missing_model");
   }
 
   if (model && !modelAllowed(key.limits.allowedModels, model)) {
-    return jsonError(403, `该 key 不允许访问模型 ${model}`, "model_not_allowed");
+    return earlyError(403, `该 key 不允许访问模型 ${model}`, "model_not_allowed");
   }
 
   // 日限额
   const used = usedToday(`key:${key.id}`);
   if (key.limits.dailyRequests && used.req >= key.limits.dailyRequests) {
-    return jsonError(429, "该 key 已达到今日请求数上限", "daily_requests_exceeded");
+    return earlyError(429, "该 key 已达到今日请求数上限", "daily_requests_exceeded");
   }
   if (key.limits.dailyTokens && used.tokens >= key.limits.dailyTokens) {
-    return jsonError(429, "该 key 已达到今日 token 上限", "daily_tokens_exceeded");
+    return earlyError(429, "该 key 已达到今日 token 上限", "daily_tokens_exceeded");
   }
 
   // 每分钟请求数
   const rpmWait = keyRpmWait(key);
   if (rpmWait !== null) {
-    return jsonError(429, "该 key 触发每分钟请求数限制", "rate_limited", {
+    return earlyError(429, "该 key 触发每分钟请求数限制", "rate_limited", {
       "retry-after": String(Math.ceil(rpmWait / 1000)),
     });
   }
 
   if (!keyAcquire(key)) {
-    return jsonError(429, "该 key 并发数已满", "concurrency_limited");
+    return earlyError(429, "该 key 并发数已满", "concurrency_limited");
   }
 
   const excluded = new Set<string>();
   const startedAt = Date.now();
+  const logId = generateLogId(startedAt);
+
+  if (serverSpan) {
+    serverSpan.setAttr("ai_proxy.log_id", logId);
+    serverSpan.setAttr("ai_proxy.key_id", key.id);
+    serverSpan.setAttr("ai_proxy.key_name", key.name);
+    serverSpan.setAttr("ai_proxy.model", model);
+    serverSpan.setAttr("ai_proxy.stream", streamRequested);
+  }
 
   let keyHeld = true;
   const releaseKeyOnce = () => {
@@ -528,6 +568,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
   ) => {
     recordRequest(
       {
+        id: logId,
         ts: Date.now(),
         keyId: key.id,
         upId,
@@ -541,6 +582,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         ms: Date.now() - startedAt,
         retries,
         err,
+        ...(traceCtx ? { traceId: traceCtx.traceId } : {}),
       },
       traceBody,
     );
@@ -559,6 +601,12 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       settings.traffic.enabled &&
       (picked.reason === "all_busy" || picked.reason === "all_slope_limited")
     ) {
+      const waitSpan = serverSpan
+        ? startSpan(traceCtx!.traceId, serverSpan.spanId, "scheduler.wait", SpanKind.INTERNAL, {
+            "ai_proxy.wait_reason": picked.reason,
+            "ai_proxy.attempt": attempt + 1,
+          })
+        : null;
       const busyDeadline = Date.now() + settings.traffic.burstQueueWaitMs;
       const slopeDeadline = Date.now() + settings.traffic.slopeQueueWaitMs;
       let slopeRequeue = false;
@@ -580,6 +628,13 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         } else {
           break;
         }
+      }
+      if (waitSpan) {
+        waitSpan.setAttr("ai_proxy.wait_acquired", Boolean(picked.up));
+        if (!picked.up) {
+          waitSpan.setError(req.signal.aborted ? "客户端取消请求" : reasonMessage(picked.reason));
+        }
+        waitSpan.end();
       }
     }
     if (!picked.up) {
@@ -635,8 +690,19 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     let prefetchedErrText: string | null = null;
     let netErr: Error | null = null;
     let needFallback = false;
+    let activeUpSpan: ActiveSpan | null = null;
 
     if (canAutoFlex) {
+      const flexSpan = serverSpan
+        ? startSpan(traceCtx!.traceId, serverSpan.spanId, "upstream.flex_attempt", SpanKind.CLIENT, {
+            "ai_proxy.upstream_id": up.id,
+            "ai_proxy.upstream_name": up.name,
+            "ai_proxy.model": model,
+            "ai_proxy.upstream_model": upstreamModel || model,
+            "ai_proxy.attempt": attempt + 1,
+            "ai_proxy.service_tier": "flex",
+          })
+        : null;
       const flexBody = injectServiceTier(baseBody, "flex");
       const flexHeaders = buildRequestHeaders(req, up, resolvedDefaultHeaders, resolvedStripHeaders);
       if (settings.flex.maxWaitTimeoutMs > 0 && !flexHeaders.has("x-ark-max-wait-timeout-ms")) {
@@ -657,17 +723,30 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
           const errText = await res.text().catch(() => "");
           if (settings.flex.fallbackToDefault && shouldFallbackFromFlex(res.status, errText)) {
             needFallback = true;
+            if (flexSpan) {
+              flexSpan.setAttr("http.status_code", res.status);
+              flexSpan.setAttr("ai_proxy.fallback", true);
+              flexSpan.setError(`Flex fallback HTTP ${res.status}`);
+              flexSpan.end();
+            }
           } else {
             upstreamRes = res;
             prefetchedErrText = errText;
+            activeUpSpan = flexSpan;
           }
         } else {
           upstreamRes = res;
           usedTier = "flex";
           sentBody = flexBody;
+          activeUpSpan = flexSpan;
         }
       } catch (err) {
         if (req.signal.aborted) {
+          if (flexSpan) {
+            flexSpan.setAttr("http.status_code", 499);
+            flexSpan.setError("客户端取消请求");
+            flexSpan.end();
+          }
           releaseUpstream(up.id);
           lastStatus = 499;
           lastError = "客户端取消请求";
@@ -675,10 +754,17 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         }
         if (isLocalFetchError(err)) {
           netErr = err as Error;
+          activeUpSpan = flexSpan;
         } else if (settings.flex.fallbackToDefault) {
           needFallback = true;
+          if (flexSpan) {
+            flexSpan.setAttr("ai_proxy.fallback", true);
+            flexSpan.setError(`Flex fallback: ${formatFetchError(err)}`);
+            flexSpan.end();
+          }
         } else {
           netErr = err as Error;
+          activeUpSpan = flexSpan;
         }
       }
     }
@@ -688,6 +774,16 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         flexFallbacks += 1;
         usedTier = "default-fallback";
       }
+      activeUpSpan = serverSpan
+        ? startSpan(traceCtx!.traceId, serverSpan.spanId, "upstream.attempt", SpanKind.CLIENT, {
+            "ai_proxy.upstream_id": up.id,
+            "ai_proxy.upstream_name": up.name,
+            "ai_proxy.model": model,
+            "ai_proxy.upstream_model": upstreamModel || model,
+            "ai_proxy.attempt": attempt + 1,
+            "ai_proxy.service_tier": needFallback ? "default-fallback" : "default",
+          })
+        : null;
       sentBody = baseBody;
       const headers = buildRequestHeaders(req, up, resolvedDefaultHeaders, resolvedStripHeaders);
       try {
@@ -704,12 +800,22 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
 
     if (!upstreamRes) {
       if (req.signal.aborted) {
+        if (activeUpSpan) {
+          activeUpSpan.setAttr("http.status_code", 499);
+          activeUpSpan.setError("客户端取消请求");
+          activeUpSpan.end();
+        }
         releaseUpstream(up.id);
         lastStatus = 499;
         lastError = "客户端取消请求";
         break;
       }
       if (isLocalFetchError(netErr)) {
+        if (activeUpSpan) {
+          activeUpSpan.setAttr("http.status_code", 400);
+          activeUpSpan.setError(formatFetchError(netErr));
+          activeUpSpan.end();
+        }
         releaseUpstream(up.id);
         lastStatus = 400;
         lastError = `请求无法转发: ${formatFetchError(netErr)}`;
@@ -717,6 +823,13 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
       }
       const fails = markFailure(up.id, 0);
       markCooldown(up.id, backoffMs(fails, settings), "network");
+      if (activeUpSpan) {
+        activeUpSpan.setAttr("http.status_code", 502);
+        activeUpSpan.setAttr("ai_proxy.failover", true);
+        activeUpSpan.setAttr("ai_proxy.cooldown_reason", "network");
+        activeUpSpan.setError(`上游网络错误: ${formatFetchError(netErr)}`);
+        activeUpSpan.end();
+      }
       releaseUpstream(up.id);
       excluded.add(up.id);
       lastStatus = 502;
@@ -727,19 +840,31 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     if (shouldFailover(upstreamRes.status)) {
       const text = prefetchedErrText ?? (await upstreamRes.text().catch(() => ""));
       const fails = markFailure(up.id, upstreamRes.status);
+      let cooldownReason = "";
       if (upstreamRes.status === 401 || upstreamRes.status === 403) {
-        markCooldown(up.id, 60 * 60_000, `HTTP ${upstreamRes.status} 疑似密钥失效`);
+        cooldownReason = `HTTP ${upstreamRes.status} 疑似密钥失效`;
+        markCooldown(up.id, 60 * 60_000, cooldownReason);
       } else if (upstreamRes.status === 402) {
-        markCooldown(up.id, 10 * 60_000, "HTTP 402 上游余额不足");
+        cooldownReason = "HTTP 402 上游余额不足";
+        markCooldown(up.id, 10 * 60_000, cooldownReason);
       } else if (upstreamRes.status === 429) {
         const isBurst = /RequestBurstTooFast|ServerOverloaded/i.test(text);
+        cooldownReason = isBurst ? "429 突发流量保护" : "429 限流";
         markCooldown(
           up.id,
           parseCooldownMs(upstreamRes.headers, text, settings),
-          isBurst ? "429 突发流量保护" : "429 限流",
+          cooldownReason,
         );
       } else if (upstreamRes.status >= 500) {
-        markCooldown(up.id, backoffMs(fails, settings), `HTTP ${upstreamRes.status}`);
+        cooldownReason = `HTTP ${upstreamRes.status}`;
+        markCooldown(up.id, backoffMs(fails, settings), cooldownReason);
+      }
+      if (activeUpSpan) {
+        activeUpSpan.setAttr("http.status_code", upstreamRes.status);
+        activeUpSpan.setAttr("ai_proxy.failover", true);
+        if (cooldownReason) activeUpSpan.setAttr("ai_proxy.cooldown_reason", cooldownReason);
+        activeUpSpan.setError(text.slice(0, 300) || `HTTP ${upstreamRes.status}`);
+        activeUpSpan.end();
       }
       releaseUpstream(up.id);
       excluded.add(up.id);
@@ -749,7 +874,7 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     }
 
     // 走到这里说明这次请求有结果了：成功或者是一个不该重试的 4xx。
-    const headersOut = responseHeaders(up, upstreamRes, usedTier, upstreamModel, model);
+    const headersOut = responseHeaders(up, upstreamRes, usedTier, upstreamModel, model, logId);
     const okStatus = upstreamRes.status;
 
     if (!streamRequested || !upstreamRes.body || prefetchedErrText !== null) {
@@ -764,13 +889,31 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
         : null;
       rawBody = null;
       sentBody = null;
+      const retries = attempt + flexFallbacks;
+      const errMsg = okStatus >= 400 ? text.slice(0, 200) : null;
+      if (activeUpSpan) {
+        activeUpSpan.setAttr("http.status_code", okStatus);
+        if (errMsg) activeUpSpan.setError(errMsg);
+        activeUpSpan.end();
+      }
+      if (serverSpan) {
+        serverSpan.setAttr("http.status_code", okStatus);
+        serverSpan.setAttr("ai_proxy.upstream_id", up.id);
+        serverSpan.setAttr("ai_proxy.upstream_name", up.name);
+        serverSpan.setAttr("ai_proxy.retries", retries);
+        serverSpan.setAttr("ai_proxy.prompt_tokens", usage.pt);
+        serverSpan.setAttr("ai_proxy.completion_tokens", usage.ct);
+        if (usage.cachedPt) serverSpan.setAttr("ai_proxy.cached_tokens", usage.cachedPt);
+        if (errMsg) serverSpan.setError(errMsg);
+        serverSpan.end();
+      }
       record(
         up.id,
         okStatus,
         usage,
         0,
-        attempt + flexFallbacks,
-        okStatus >= 400 ? text.slice(0, 200) : null,
+        retries,
+        errMsg,
         traceBody,
       );
       return new Response(text, { status: okStatus, headers: headersOut });
@@ -800,13 +943,36 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
                 truncated: Boolean(reqTrace?.truncated || captured?.truncated),
               }
             : null;
+        const ttftMs = firstByteAt ? firstByteAt - startedAt : 0;
+        const retries = attempt + flexFallbacks;
+        const errMsg = completed ? null : "客户端提前断开";
+        if (activeUpSpan) {
+          activeUpSpan.setAttr("http.status_code", okStatus);
+          activeUpSpan.setAttr("ai_proxy.ttft_ms", ttftMs);
+          activeUpSpan.setAttr("ai_proxy.stream_completed", completed);
+          if (!completed || okStatus >= 400) activeUpSpan.setError(errMsg ?? `HTTP ${okStatus}`);
+          activeUpSpan.end();
+        }
+        if (serverSpan) {
+          serverSpan.setAttr("http.status_code", okStatus);
+          serverSpan.setAttr("ai_proxy.upstream_id", up.id);
+          serverSpan.setAttr("ai_proxy.upstream_name", up.name);
+          serverSpan.setAttr("ai_proxy.retries", retries);
+          serverSpan.setAttr("ai_proxy.ttft_ms", ttftMs);
+          serverSpan.setAttr("ai_proxy.stream_completed", completed);
+          serverSpan.setAttr("ai_proxy.prompt_tokens", usage.pt);
+          serverSpan.setAttr("ai_proxy.completion_tokens", usage.ct);
+          if (usage.cachedPt) serverSpan.setAttr("ai_proxy.cached_tokens", usage.cachedPt);
+          if (!completed || okStatus >= 400) serverSpan.setError(errMsg ?? `HTTP ${okStatus}`);
+          serverSpan.end();
+        }
         record(
           up.id,
           okStatus,
           usage,
-          firstByteAt ? firstByteAt - startedAt : 0,
-          attempt + flexFallbacks,
-          completed ? null : "客户端提前断开",
+          ttftMs,
+          retries,
+          errMsg,
           traceBody,
         );
       },
@@ -820,21 +986,34 @@ export async function handleProxy(req: Request, options: ProxyOptions): Promise<
     ? buildTraceBody(rawBody ?? "", errPrep?.text ?? "", Boolean(errPrep?.truncated), maxBodyBytes, redactBase64)
     : null;
   rawBody = null;
+  const finalStatus =
+    slopeRetryAfterSec !== undefined
+      ? 429
+      : lastStatus === 400 || lastStatus === 429
+        ? lastStatus
+        : 502;
+  const totalRetries = settings.maxAttempts + flexFallbacks;
+  if (serverSpan) {
+    serverSpan.setAttr("http.status_code", finalStatus);
+    if (lastUpId) serverSpan.setAttr("ai_proxy.upstream_id", lastUpId);
+    serverSpan.setAttr("ai_proxy.retries", totalRetries);
+    serverSpan.setError(lastError || "所有上游都失败了");
+    serverSpan.end();
+  }
   record(
     lastUpId,
     lastStatus,
     { pt: 0, ct: 0, exact: false },
     0,
-    settings.maxAttempts + flexFallbacks,
+    totalRetries,
     lastError,
     traceBody,
   );
   if (slopeRetryAfterSec !== undefined) {
     return jsonError(429, lastError, "slope_limited", { "retry-after": String(slopeRetryAfterSec) });
   }
-  const httpStatus = lastStatus === 400 || lastStatus === 429 ? lastStatus : 502;
   const errCode = lastStatus === 400 ? "invalid_request" : "upstream_failed";
-  return jsonError(httpStatus, lastError || "所有上游都失败了", errCode);
+  return jsonError(finalStatus, lastError || "所有上游都失败了", errCode);
 }
 
 /** 决策模型（火山方舟 System One / OpenRouter Decisions）专用转发入口：仅调度按量付费上游，自动匹配端点与请求头并禁用 flex 与流式。 */

@@ -70,9 +70,16 @@ import { formatCost } from "../lib/format";
 import { authHint } from "../lib/hints";
 import { listUpstreamModels } from "../lib/models";
 import { signRequest, fetchVolcengineQuota, listAgentPlanModels } from "../lib/quota/volcengine";
+import {
+  flushSpans,
+  parseTraceparent,
+  resetTelemetryForTest,
+  resolveOtlpEndpoint,
+} from "../lib/telemetry";
 
-// 隔离本地 .env.local 中的 MYSQL_URL，避免跑自检时把测试请求写入线上/本地库
+// 隔离本地 .env.local 中的 MYSQL_URL 与 OTEL_EXPORTER_OTLP_ENDPOINT，避免跑自检时把测试请求写入线上/本地库或外部 Tempo
 delete process.env.MYSQL_URL;
+delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
 
 let passed = 0;
 function check(name: string, fn: () => void) {
@@ -2359,6 +2366,315 @@ await checkAsync("getLocalLogById 能从按天 JSONL 文件精确检索日志", 
     assert.equal(await getLocalLogById(generateLogId(ts - 1000), tmpDir), null);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// OTLP 链路追踪（仅被动跟随入站 traceparent）与日志 traceId 关联
+// ---------------------------------------------------------------------------
+
+check("parseTraceparent 校验 W3C traceparent 格式与采样标志", () => {
+  assert.deepEqual(parseTraceparent("00-0AF7651916CD43DD8448EB211C80319C-B7AD6B7169203331-01"), {
+    traceId: "0af7651916cd43dd8448eb211c80319c",
+    parentSpanId: "b7ad6b7169203331",
+    sampled: true,
+  });
+  assert.deepEqual(parseTraceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00"), {
+    traceId: "0af7651916cd43dd8448eb211c80319c",
+    parentSpanId: "b7ad6b7169203331",
+    sampled: false,
+  });
+  assert.equal(parseTraceparent(null), null);
+  assert.equal(parseTraceparent("ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"), null);
+  assert.equal(parseTraceparent("00-00000000000000000000000000000000-b7ad6b7169203331-01"), null);
+  assert.equal(parseTraceparent("00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01"), null);
+  assert.equal(parseTraceparent("00-short-span-01"), null);
+});
+
+check("resolveOtlpEndpoint 自动补齐 /v1/traces 路径", () => {
+  const prev = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  try {
+    delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    assert.equal(resolveOtlpEndpoint(), null);
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://tempo:4318/";
+    assert.equal(resolveOtlpEndpoint(), "http://tempo:4318/v1/traces");
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://tempo:4318/v1/traces";
+    assert.equal(resolveOtlpEndpoint(), "http://tempo:4318/v1/traces");
+  } finally {
+    if (prev === undefined) delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    else process.env.OTEL_EXPORTER_OTLP_ENDPOINT = prev;
+  }
+});
+
+check("buildRequestHeaders 剥离 traceparent 与 tracestate 防止透传给外部上游", () => {
+  const targetUp = normalizeConfig({
+    upstreams: [up("u_strip_trace", { baseUrl: "https://ark.cn-beijing.volces.com/api/v3", apiKey: "sk-up" })],
+  }).upstreams[0];
+  const req = new Request("http://localhost/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      authorization: "Bearer sk-client",
+      traceparent: "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+      tracestate: "rojo=00f067aa0ba902b7",
+      "x-custom-keep": "yes",
+    },
+    body: "{}",
+  });
+  const out = buildRequestHeaders(req, targetUp);
+  assert.equal(out.has("traceparent"), false);
+  assert.equal(out.has("tracestate"), false);
+  assert.equal(out.get("x-custom-keep"), "yes");
+  assert.equal(out.get("authorization"), "Bearer sk-up");
+});
+
+await checkAsync("handleProxy 仅跟随有效 sampled traceparent 上报 Tempo、记录 traceId 并隔离其他项目请求", async () => {
+  const prevFetch = globalThis.fetch;
+  const prevOtlp = process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+  const gStore = globalThis as unknown as { __aiProxyStore?: { config: unknown } };
+  const storeObj = gStore.__aiProxyStore;
+  assert.ok(storeObj);
+  const prevConfig = storeObj.config;
+
+  const ts = Date.now();
+  const up1 = `otel_u1_${ts}`;
+  const up2 = `otel_u2_${ts}`;
+  storeObj.config = normalizeConfig({
+    settings: {
+      maxAttempts: 2,
+      trace: { enabled: false, maxBodyKb: 128, redactBase64: false },
+      traffic: { enabled: false },
+      flex: { enabled: false, startTime: "00:00", endTime: "00:00", maxWaitTimeoutMs: 60_000, fallbackToDefault: true },
+    },
+    upstreams: [
+      up(up1, { baseUrl: "https://up1.example/v1", apiKey: "sk-u1", priority: 10, models: ["gpt-5"] }),
+      up(up2, { baseUrl: "https://up2.example/v1", apiKey: "sk-u2", priority: 20, models: ["gpt-5"] }),
+    ],
+    keys: [{ id: "k_otel", name: "kiosk-key", key: "sk-kiosk-otel", enabled: true }],
+  });
+
+  type ExportedSpan = {
+    traceId: string;
+    spanId: string;
+    parentSpanId?: string;
+    name: string;
+    kind: number;
+    startTimeUnixNano: string;
+    endTimeUnixNano: string;
+    attributes: { key: string; value: { stringValue: string } }[];
+    status: { code: number; message?: string };
+  };
+  const otlpPayloads: { resourceSpans: { resource: { attributes: { key: string; value: { stringValue: string } }[] }; scopeSpans: { spans: ExportedSpan[] }[] }[] }[] = [];
+  let failOtlpExport = false;
+  let upstreamMode: "non_stream" | "stream" | "failover" = "non_stream";
+  let failoverCalls = 0;
+
+  try {
+    resetTelemetryForTest();
+    process.env.OTEL_EXPORTER_OTLP_ENDPOINT = "http://tempo.local:4318";
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "http://tempo.local:4318/v1/traces") {
+        if (failOtlpExport) {
+          return new Response("down", { status: 503 });
+        }
+        otlpPayloads.push(JSON.parse(String(init?.body ?? "{}")));
+        return Response.json({});
+      }
+      const hdrs = new Headers(init?.headers);
+      assert.equal(hdrs.has("traceparent"), false);
+
+      if (upstreamMode === "non_stream") {
+        return Response.json({
+          id: "cmpl-1",
+          usage: { prompt_tokens: 120, completion_tokens: 30, prompt_tokens_details: { cached_tokens: 80 } },
+          choices: [{ message: { role: "assistant", content: "ok" } }],
+        });
+      }
+      if (upstreamMode === "stream") {
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+            controller.enqueue(
+              enc.encode('data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":12}}\n\n'),
+            );
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      failoverCalls += 1;
+      if (failoverCalls === 1) {
+        return Response.json({ error: { message: "rate limited" } }, { status: 429 });
+      }
+      return Response.json({
+        usage: { prompt_tokens: 20, completion_tokens: 5 },
+        choices: [{ message: { role: "assistant", content: "recovered" } }],
+      });
+    }) as unknown as typeof fetch;
+
+    // 1. 其他项目请求：无 traceparent 或 sampled=00 时不上报 Tempo
+    const resPlain = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: "Bearer sk-kiosk-otel" },
+        body: JSON.stringify({ model: "gpt-5", messages: [{ role: "user", content: "other project" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(resPlain.status, 200);
+    assert.ok(resPlain.headers.get("x-ai-proxy-log-id"));
+
+    const resUnsampled = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-kiosk-otel",
+          traceparent: "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00",
+        },
+        body: JSON.stringify({ model: "gpt-5", messages: [{ role: "user", content: "unsampled" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(resUnsampled.status, 200);
+    await flushSpans();
+    assert.equal(otlpPayloads.length, 0);
+
+    // 2. SmartEduKiosk 非流式请求：跟随 traceparent 并记录完整属性
+    const traceId = "11111111111111111111111111111111";
+    const clientSpanId = "2222222222222222";
+    const resTraced = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-kiosk-otel",
+          traceparent: `00-${traceId}-${clientSpanId}-01`,
+        },
+        body: JSON.stringify({ model: "gpt-5", messages: [{ role: "user", content: "kiosk grading" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(resTraced.status, 200);
+    const logId1 = resTraced.headers.get("x-ai-proxy-log-id");
+    assert.ok(logId1);
+    await flushSpans();
+    assert.equal(otlpPayloads.length, 1);
+
+    const rs = otlpPayloads[0].resourceSpans[0];
+    assert.equal(rs.resource.attributes[0].key, "service.name");
+    assert.equal(rs.resource.attributes[0].value.stringValue, "ai-proxy");
+    const spans1 = rs.scopeSpans[0].spans;
+    assert.equal(spans1.length, 2);
+    const server1 = spans1.find((s) => s.kind === 2);
+    const client1 = spans1.find((s) => s.kind === 3);
+    assert.ok(server1 && client1);
+    assert.equal(server1.traceId, traceId);
+    assert.equal(server1.parentSpanId, clientSpanId);
+    assert.equal(client1.parentSpanId, server1.spanId);
+    const attrMap = (s: ExportedSpan) => Object.fromEntries(s.attributes.map((a) => [a.key, a.value.stringValue]));
+    assert.equal(attrMap(server1)["ai_proxy.log_id"], logId1);
+    assert.equal(attrMap(server1)["ai_proxy.prompt_tokens"], "120");
+    assert.equal(attrMap(server1)["ai_proxy.cached_tokens"], "80");
+    assert.equal(
+      matchesLogFilter(
+        {
+          id: logId1!,
+          traceId,
+          ts: Date.now(),
+          keyId: "k_otel",
+          upId: up1,
+          model: "gpt-5",
+          status: 200,
+          stream: false,
+          pt: 120,
+          ct: 30,
+          ttftMs: 0,
+          ms: 10,
+          retries: 0,
+          err: null,
+        },
+        { q: traceId },
+      ),
+      true,
+    );
+
+    // 3. 流式 SSE 请求：消费结束后 span 才闭合，含 ttft_ms 与 token 数
+    otlpPayloads.length = 0;
+    upstreamMode = "stream";
+    const resStream = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-kiosk-otel",
+          traceparent: `00-${traceId}-3333333333333333-01`,
+        },
+        body: JSON.stringify({ model: "gpt-5", stream: true, messages: [{ role: "user", content: "stream" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(resStream.status, 200);
+    await resStream.text();
+    await flushSpans();
+    assert.equal(otlpPayloads.length, 1);
+    const streamServer = otlpPayloads[0].resourceSpans[0].scopeSpans[0].spans.find((s) => s.kind === 2);
+    assert.ok(streamServer);
+    assert.equal(attrMap(streamServer)["ai_proxy.stream_completed"], "true");
+    assert.equal(attrMap(streamServer)["ai_proxy.prompt_tokens"], "50");
+
+    // 4. 换号重试：第一个 CLIENT span 为 ERROR，第二个 CLIENT span 为 OK
+    otlpPayloads.length = 0;
+    upstreamMode = "failover";
+    failoverCalls = 0;
+    const resFailover = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-kiosk-otel",
+          traceparent: `00-${traceId}-4444444444444444-01`,
+        },
+        body: JSON.stringify({ model: "gpt-5", messages: [{ role: "user", content: "failover" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(resFailover.status, 200);
+    await flushSpans();
+    const failoverSpans = otlpPayloads[0].resourceSpans[0].scopeSpans[0].spans;
+    const clientSpans = failoverSpans.filter((s) => s.kind === 3);
+    assert.equal(clientSpans.length, 2);
+    assert.equal(clientSpans[0].status.code, 2);
+    assert.equal(clientSpans[1].status.code, 1);
+
+    // 5. Tempo 导出失败时绝不影响主转发响应
+    failOtlpExport = true;
+    upstreamMode = "non_stream";
+    const resWhenTempoDown = await handleProxy(
+      new Request("http://localhost/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer sk-kiosk-otel",
+          traceparent: `00-${traceId}-5555555555555555-01`,
+        },
+        body: JSON.stringify({ model: "gpt-5", messages: [{ role: "user", content: "tempo down" }] }),
+      }),
+      { path: "/chat/completions" },
+    );
+    assert.equal(resWhenTempoDown.status, 200);
+    await flushSpans();
+  } finally {
+    resetTelemetryForTest();
+    globalThis.fetch = prevFetch;
+    storeObj.config = prevConfig;
+    if (prevOtlp === undefined) delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
+    else process.env.OTEL_EXPORTER_OTLP_ENDPOINT = prevOtlp;
+    clearCooldown(up1);
+    clearCooldown(up2);
   }
 });
 

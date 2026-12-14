@@ -86,10 +86,12 @@ CREATE TABLE IF NOT EXISTS request_logs (
   retries   TINYINT NOT NULL DEFAULT 0,
   err       VARCHAR(512) NULL,
   has_body  TINYINT(1) NOT NULL DEFAULT 0,
+  trace_id  CHAR(32) NULL,
   INDEX idx_ts (ts DESC),
   INDEX idx_key_ts (key_id, ts DESC),
   INDEX idx_up_ts (up_id, ts DESC),
-  INDEX idx_model_ts (model, ts DESC)
+  INDEX idx_model_ts (model, ts DESC),
+  INDEX idx_trace_id (trace_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`;
 
 const CREATE_CONFIG_SQL = `
@@ -131,6 +133,27 @@ async function ensureDatabaseExists(url: string): Promise<void> {
   }
 }
 
+async function ensureRequestLogsColumns(pool: Pool): Promise<void> {
+  const [cols] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM request_logs LIKE 'trace_id'");
+  if (cols.length === 0) {
+    try {
+      await pool.query("ALTER TABLE request_logs ADD COLUMN trace_id CHAR(32) NULL");
+    } catch (err) {
+      const dbErr = err as { code?: string; errno?: number };
+      if (dbErr.code !== "ER_DUP_FIELDNAME" && dbErr.errno !== 1060) throw err;
+    }
+  }
+  const [indexes] = await pool.query<RowDataPacket[]>("SHOW INDEX FROM request_logs WHERE Key_name = 'idx_trace_id'");
+  if (indexes.length === 0) {
+    try {
+      await pool.query("ALTER TABLE request_logs ADD INDEX idx_trace_id (trace_id)");
+    } catch (err) {
+      const dbErr = err as { code?: string; errno?: number };
+      if (dbErr.code !== "ER_DUP_KEYNAME" && dbErr.errno !== 1061) throw err;
+    }
+  }
+}
+
 export async function initMysql(): Promise<boolean> {
   const url = process.env.MYSQL_URL?.trim();
   if (!url) return false;
@@ -162,6 +185,7 @@ export async function initMysql(): Promise<boolean> {
           throw err;
         }
       }
+      await ensureRequestLogsColumns(pool);
       await pool.query(CREATE_CONFIG_SQL);
       await pool.query(CREATE_USAGE_SQL);
       state.ready = true;
@@ -373,11 +397,12 @@ async function flushOnce(): Promise<void> {
       Math.min(127, Math.max(0, line.retries)),
       line.err ? line.err.slice(0, 512) : null,
       line.hasBody ? 1 : 0,
+      line.traceId ? line.traceId.slice(0, 32) : null,
     ]);
 
     try {
       await state.pool.query(
-        "INSERT INTO request_logs (id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body) VALUES ?",
+        "INSERT INTO request_logs (id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body, trace_id) VALUES ?",
         [logRows],
       );
     } catch (err) {
@@ -410,11 +435,13 @@ interface LogRow extends RowDataPacket {
   retries: number;
   err: string | null;
   has_body: number;
+  trace_id: string | null;
 }
 
 function rowToLog(r: LogRow): RequestLogLine {
   return {
     id: r.id,
+    ...(r.trace_id ? { traceId: r.trace_id } : {}),
     ts: Number(r.ts),
     keyId: r.key_id,
     upId: r.up_id,
@@ -475,9 +502,9 @@ export async function queryMysqlLogs(options: LogQueryOptions = {}): Promise<Req
     const q = filter.q.trim().toLowerCase();
     if (q) {
       where.push(
-        "(LOCATE(?, LOWER(COALESCE(err, ''))) > 0 OR LOCATE(?, LOWER(model)) > 0 OR LOCATE(?, LOWER(id)) > 0)",
+        "(LOCATE(?, LOWER(COALESCE(err, ''))) > 0 OR LOCATE(?, LOWER(model)) > 0 OR LOCATE(?, LOWER(id)) > 0 OR LOCATE(?, LOWER(COALESCE(trace_id, ''))) > 0)",
       );
-      params.push(q, q, q);
+      params.push(q, q, q, q);
     }
   }
   if (filter?.status) {
@@ -533,7 +560,7 @@ export async function queryMysqlLogs(options: LogQueryOptions = {}): Promise<Req
         ? `ts ${dir}, id ${dir}`
         : `${col} ${dir}, ts DESC, id DESC`;
 
-  const sql = `SELECT id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body
+  const sql = `SELECT id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body, trace_id
     FROM request_logs
     ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
     ORDER BY ${orderBy}
@@ -568,7 +595,7 @@ export async function getMysqlLogBody(id: string): Promise<LogDetail | null> {
   if (!ok || !state.pool) return null;
 
   const [logRows] = await state.pool.query<LogRow[]>(
-    "SELECT id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body FROM request_logs WHERE id = ? LIMIT 1",
+    "SELECT id, ts, key_id, up_id, model, status, stream, pt, ct, cached_pt, ttft_ms, ms, retries, err, has_body, trace_id FROM request_logs WHERE id = ? LIMIT 1",
     [id],
   );
   if (logRows.length === 0) return null;

@@ -74,7 +74,8 @@ export function matchesLogFilter(log: RequestLogLine, filter?: LogQueryFilter): 
       const hitErr = (log.err ?? "").toLowerCase().includes(needle);
       const hitModel = log.model.toLowerCase().includes(needle);
       const hitId = (log.id ?? "").toLowerCase().includes(needle);
-      if (!hitErr && !hitModel && !hitId) return false;
+      const hitTraceId = (log.traceId ?? "").toLowerCase().includes(needle);
+      if (!hitErr && !hitModel && !hitId && !hitTraceId) return false;
     }
   }
 

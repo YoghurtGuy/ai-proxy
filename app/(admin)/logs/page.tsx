@@ -896,7 +896,7 @@ export default function LogsPage() {
 
             <div className="col-span-2 flex flex-col gap-1 sm:col-span-1">
               <Label htmlFor="log-q" className="text-xs text-muted-foreground">
-                关键词（错误 / ID）
+                关键词（错误 / ID / Trace）
               </Label>
               <div className="relative">
                 <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -911,7 +911,7 @@ export default function LogsPage() {
                       setPage(1);
                     }
                   }}
-                  placeholder="错误信息 / 日志 ID"
+                  placeholder="错误信息 / 日志 ID / Trace ID"
                 />
               </div>
             </div>
@@ -1223,6 +1223,22 @@ export default function LogsPage() {
                 {formatNumber(selected.ct)}
                 {selected.cost != null ? ` · 费用 ${formatCost(selected.cost)}` : ""} · 首字 {formatMs(selected.ttftMs)} / 耗时 {formatMs(selected.ms)}
               </DialogDescription>
+            ) : null}
+            {selected?.traceId || selected?.id ? (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-muted-foreground font-mono">
+                {selected.id ? (
+                  <span className="inline-flex items-center gap-1">
+                    Log ID: {selected.id}
+                    <CopyButton text={selected.id} />
+                  </span>
+                ) : null}
+                {selected.traceId ? (
+                  <span className="inline-flex items-center gap-1">
+                    Trace ID: {selected.traceId}
+                    <CopyButton text={selected.traceId} />
+                  </span>
+                ) : null}
+              </div>
             ) : null}
           </DialogHeader>
 

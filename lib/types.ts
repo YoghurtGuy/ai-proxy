@@ -187,6 +187,7 @@ export interface QuotaSnapshot {
 
 export interface RequestLogLine {
   id?: string;
+  traceId?: string;
   ts: number;
   keyId: string;
   upId: string;
